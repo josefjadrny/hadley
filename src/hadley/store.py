@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS runs (
     plan_state    TEXT,
     question      TEXT,
     answer        TEXT,
+    team_state    TEXT,
     result        TEXT,
     error         TEXT,
     created_at    REAL NOT NULL,
@@ -89,6 +90,9 @@ class Run:
     plan_state: str | None  # None, "pending" (waiting for approval), "approved", "active"
     question: str | None  # Mother's open question to the user
     answer: str | None  # the user's answer, until it is delivered to Mother
+    # team_state: "planning" (Mother plans, no team yet) → "chosen" (tell her the team) → "assigning"
+    # (she puts names on the steps; the user confirms) → "ready" (she delegates)
+    team_state: str | None
     result: str | None
     error: str | None
     created_at: float
@@ -145,7 +149,7 @@ class Store:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)")}
         if "plan_state" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN plan_state TEXT")
-        for col in ("question", "answer"):
+        for col in ("question", "answer", "team_state"):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
@@ -175,13 +179,14 @@ class Store:
         root_agent: str,
         root_task: str | None = None,
         plan_state: str | None = None,
+        team_state: str = "ready",
     ) -> tuple[Run, Job]:
         now = time.time()
         with self.tx() as c:
             cur = c.execute(
                 "INSERT INTO runs(name, project_path, config_json, goal, workdir, status, plan_state,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (name, project_path, json.dumps(config), goal, workdir, "queued", plan_state, now, now),
+                " team_state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (name, project_path, json.dumps(config), goal, workdir, "queued", plan_state, team_state, now, now),
             )
             run_id = cur.lastrowid
             cur = c.execute(

@@ -285,8 +285,15 @@ class Project(_Strict):
             stack.extend(self.agents[cur].can_call)
         return seen
 
+    @property
+    def has_team(self) -> bool:
+        """Mother needs a team to do the work (she plans alone, but never works alone)."""
+        return bool(self.agents[self.root].can_call)
+
     def warnings(self) -> list[str]:
         out = []
+        if not self.has_team:
+            out.append("Mother has no team yet: you choose it after her plan (in `hadley run`)")
         unreachable = set(self.agents) - self.reachable()
         for name in sorted(unreachable):
             out.append(f"agent '{name}' is not reachable from root '{self.root}'")
@@ -310,19 +317,26 @@ class Project(_Strict):
     def tree_lines(self) -> list[str]:
         """ASCII rendering of the call graph starting at the root."""
         lines: list[str] = []
+        shown: set[str] = set()
 
         def walk(name: str, prefix: str, last: bool, path: tuple[str, ...], top: bool) -> None:
             a = self.agents[name]
-            meta = ", ".join(x for x in [a.model, a.effort] if x)
-            if a.mcp:
-                meta = ", ".join(x for x in [meta, "mcp: " + " ".join(a.mcp)] if x)
-            label = self.label(name) + (f" [{meta}]" if meta else "") + f" - {a.purpose}"
+            if name in shown:  # an agent several others can call: describe it once
+                label = f"{self.label(name)} (see above)"
+            else:
+                meta = ", ".join(x for x in [a.model, a.effort] if x)
+                if a.mcp:
+                    meta = ", ".join(x for x in [meta, "mcp: " + " ".join(a.mcp)] if x)
+                purpose = " ".join(a.purpose.split())
+                purpose = purpose if len(purpose) <= 110 else purpose[:109] + "…"
+                label = self.label(name) + (f" [{meta}]" if meta else "") + f" - {purpose}"
             if top:
                 lines.append(label)
             else:
                 lines.append(prefix + ("└── " if last else "├── ") + label)
-            if name in path:
+            if name in path or name in shown:
                 return
+            shown.add(name)
             kids = a.can_call
             child_prefix = prefix if top else prefix + ("    " if last else "│   ")
             for i, k in enumerate(kids):
@@ -466,23 +480,6 @@ def fill_template(text: str, *, goal: str | None = None, plan_approval: bool | N
 
 TEMPLATES = {
     # Just Mother: research, analysis, writing, coding, whatever the goal needs.
-    "minimal": _HEADER
-    + """
-agents:
-  mother:
-    purpose: Own the goal and work on it until it is done, then report the results.
-    # alias: Mother        # display name; without one, agents are named after the
-    #                      # androids of the Alien films: Ash, Bishop, Call, David, ...
-    model: opus
-    effort: high
-    # To give Mother a team, add agents below and list them here, e.g.:
-    # can_call: [researcher]
-
-  # researcher:
-  #   purpose: Investigate one question in depth and report findings with sources.
-  #   model: sonnet
-  #   effort: medium
-""",
     # A software team: Mother plans and delegates, specialists build, test and review.
     "coding": _HEADER
     + """
@@ -490,8 +487,8 @@ agents:
   mother:
     purpose: Plan the work, split it into tasks, delegate, check results, and report.
     instructions: |
-      Do not write code yourself. Break the goal into small, verifiable tasks
-      and hand each one to the right agent. Review what comes back before moving on.
+      Break the goal into small, verifiable tasks and hand each one to the right agent.
+      Review what comes back before moving on.
     model: opus
     effort: high
     can_call: [coder, reviewer, tester]
@@ -513,4 +510,59 @@ agents:
     effort: medium
     # mcp: [playwright]   # e.g. let the tester drive a real browser (define it above)
 """,
+    # A research team: for investigating, comparing, analysing and writing, not coding.
+    "research": _HEADER
+    + """
+agents:
+  mother:
+    purpose: Plan the investigation, split it into questions, delegate, check results, and report.
+    instructions: |
+      Break the goal into focused questions and hand each one to the right agent.
+      Check every report before relying on it, and send follow-ups where evidence is thin.
+    model: opus
+    effort: high
+    can_call: [researcher, writer, reviewer]
+
+  researcher:
+    purpose: Investigate one question in depth (web, documents, data) and report findings with sources.
+    model: sonnet
+    effort: medium
+
+  writer:
+    purpose: Turn findings into a clear document (report, comparison, summary) in the working directory.
+    model: sonnet
+    effort: medium
+
+  reviewer:
+    purpose: Check a document for errors, gaps and unsupported claims; list required fixes.
+    model: opus
+    effort: high
+""",
 }
+HEADER = _HEADER  # the part of a project file above `agents:`
+
+# What `hadley init` writes: Mother alone. She plans first; the team is chosen after the plan.
+BASE_TEMPLATE = (
+    _HEADER
+    + """
+agents:
+  mother:
+    purpose: Plan the work, delegate it to the team, check the results, and report.
+    # alias: Mother        # display name; without one, agents are named after the
+    #                      # androids of the Alien films: Ash, Bishop, Call, David, ...
+    model: opus
+    effort: high
+    # Her team is chosen after the plan (you write it, or Mother proposes one). Example:
+    # can_call: [coder, reviewer]
+
+  # coder:
+  #   purpose: Implement one clearly scoped task in the project.
+  #   model: sonnet
+  #   effort: medium
+  #
+  # reviewer:
+  #   purpose: Review changes for bugs and design problems; approve or list required fixes.
+  #   model: opus
+  #   effort: high
+"""
+)

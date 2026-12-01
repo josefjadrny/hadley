@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from mcp.server.mcpserver import MCPServer
 
@@ -19,10 +20,13 @@ from . import project_files, prompts
 from .config import parse_project
 from .store import JOB_FINAL, Job, Run, Store
 
-POLL_SECONDS = 2.0
+POLL_SECONDS = float(os.environ.get("HADLEY_DELEGATE_POLL", "2"))  # how often delegate checks on the child
 
 APPROVAL_REASON = "waiting for plan approval: review with `hadley plan`, approve with `hadley resume`"
 QUESTION_REASON = "Mother has a question: answer with `hadley answer`"
+TEAM_REASON = "the plan is ready: approve it and choose the team with `hadley resume` (in a terminal)"
+ASSIGN_REASON = "Mother assigned the steps: confirm with `hadley resume` (see `hadley plan`)"
+NOT_READY = ("planning", "chosen", "assigning")  # team states in which Mother may not delegate
 
 
 def finish_wait(store: Store, parent_id: int) -> None:
@@ -52,6 +56,10 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
         allowed = ", ".join(project.label(n) for n in me.can_call) or "none"
         return f"ERROR: {project.label(caller.agent)} may not delegate to '{agent}'. Allowed: {allowed}."
     agent = target
+    if run.team_state == "planning":
+        return "ERROR: your team is chosen after the plan. Write the plan with plan_write and end your turn."
+    if run.team_state in NOT_READY:
+        return "ERROR: the user has not confirmed who does which step yet. Write the assigned plan and end your turn."
     if project.plan_approval and run.plan_state not in ("approved", "active"):
         return (
             "ERROR: this project needs the user to approve the plan before work is delegated. "
@@ -115,9 +123,11 @@ def plan_write_impl(store: Store, job_id: int, plan: str) -> str:
     store.add_event(run.id, job.id, "plan", f"plan updated ({steps} steps)" if steps else "plan updated")
 
     project = parse_project(run.config)
-    if project.plan_approval and run.plan_state not in ("approved", "active"):
-        store.update_run(run.id, plan_state="pending", status="paused", paused_until=None, pause_reason=APPROVAL_REASON)
-        store.add_event(run.id, None, "info", APPROVAL_REASON)
+    needs_user = run.team_state in NOT_READY  # the plan before the team, or the assignments
+    if (project.plan_approval or needs_user) and run.plan_state not in ("approved", "active"):
+        reason = {"planning": TEAM_REASON}.get(run.team_state, ASSIGN_REASON if needs_user else APPROVAL_REASON)
+        store.update_run(run.id, plan_state="pending", status="paused", paused_until=None, pause_reason=reason)
+        store.add_event(run.id, None, "info", reason)
         return (
             "Plan saved. The user must approve it before work continues, so Hadley pauses the run "
             "now. End your turn with a one-line summary; you will be resumed after approval."
@@ -164,10 +174,12 @@ def serve(job_id: int) -> None:
     if job is None:
         mcp.run("stdio")
         return
-    project = parse_project(store.get_run(job.run_id).config)
+    run = store.get_run(job.run_id)
+    project = parse_project(run.config)
     me = project.agents[job.agent]
+    no_delegate = job.parent_id is None and run.team_state in NOT_READY
 
-    if me.can_call:
+    if me.can_call and not no_delegate:
         callees = [f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in me.can_call]
 
         @mcp.tool(

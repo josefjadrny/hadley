@@ -77,8 +77,8 @@ run 3 (crm): done
 
 - **Developers** who want to hand off whole pieces of work, like a small app, a refactor or a
   test suite, and come back to a result rather than a half-finished chat.
-- **Researchers, analysts and writers.** Mother on her own can investigate a topic, compare
-  options or draft a report. Agents are not just for code.
+- **Researchers, analysts and writers.** The research team (researcher, writer, reviewer) can
+  investigate a topic, compare options or draft a report. Agents are not just for code.
 - **People designing agent teams**, who want to try "planner + coder + reviewer" setups and
   share them as a file.
 
@@ -130,15 +130,24 @@ cd my-project
 hadley init
 ```
 
-`hadley init` asks two things, then Mother gets to work:
+`hadley init` asks for the task and whether you already have a plan, then it goes in this order:
 
-```text
-What should Mother do? Describe the task: Build a small CRM in FastAPI with contacts and search
-Do you already have a plan? Path to a Markdown file (Enter: Mother writes the plan):
-```
+1. **The plan.** Mother writes it (or you bring your own) and you approve it. While planning,
+   Mother thinks only about the work, not about who will do it.
+2. **The team.** Only now: who carries out the plan?
 
-- **No plan?** Mother writes one and shows it to you. Press Enter to approve it, and the team starts.
-- **Have a plan?** Give its path. It counts as approved, and Mother carries it out.
+   ```text
+   Who should carry out the plan?
+     1) I'll specify the team (opens hadley.yaml in your editor)
+     2) Mother specifies the team
+   Team [1-2, Enter = 1]:
+   ```
+
+   Either way you see the whole tree (agents, models, who calls whom) and approve it. If Mother
+   proposes the team, you can tell her what to change.
+3. **The work.** Mother assigns each step of the plan to an agent and delegates. She never does
+   the work herself.
+
 - **Mother is unsure?** She asks you right there in the terminal, then continues. (For background
   runs: `hadley status` shows her question and `hadley answer "…"` replies.)
 
@@ -146,7 +155,9 @@ Your answers are saved in `.hadley/hadley.yaml`, so the next run is just `hadley
 write the file yourself? Press Enter at the first question, then edit `goal:` and use
 `hadley validate` and `hadley run`.
 
-- **Want a ready-made software team** (Mother + coder, reviewer, tester)? Use `hadley init -t coding`.
+- **Want a ready-made team in the file from the start?** `hadley init -t coding` (coder, reviewer,
+  tester) or `-t research` (researcher, writer, reviewer). You still confirm it after the plan.
+- **Want your own team?** Edit `agents:` in `.hadley/hadley.yaml`. See [the project file](#the-project-file).
 - **Want an agent to use a browser or another tool?** Add an MCP server under `mcp_servers` and
   list it in that agent's `mcp`. See [the project file](#the-project-file).
 - **Want to change the plan before approving?** Answer "n" when Mother shows it, edit
@@ -156,7 +167,8 @@ write the file yourself? Press Enter at the first question, then edit `goal:` an
 - **Want to stop?** Press **Ctrl-C** at any time. Everything is saved, and `hadley resume`
   continues where the agents stopped.
 - **Want it to run unattended**, in the background and after reboots? Install the service once,
-  then start runs with `-d`:
+  then start runs with `-d`. Nobody is there to pick the team, so the project file must already
+  have one (from an earlier run, `-t`, or your own `agents:`):
 
 ```bash
 hadley service install        # Linux: systemd user service · macOS: launchd agent
@@ -194,7 +206,7 @@ my-project/                 ← your project; the agents work here
 | Concept | Meaning |
 |---|---|
 | **Project** | A folder with a `.hadley/` inside. You can have as many as you like, and different projects can run at the same time. |
-| **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, asks you when she's unsure, and writes the final report. |
+| **Mother** | The root agent and team lead. She receives the task (`goal`), plans, delegates every piece of work to her team, checks the results, asks you when she's unsure, and writes the final report. She never works alone. |
 | **Team** | The other agents, each with a purpose, model, effort, skills, MCP servers and permissions. |
 | **Plan** | Mother's checklist of steps and who does them, kept in `.hadley/plan.md`. Only Mother can change it (other agents get no plan tools), and you can read or edit it. |
 | **`can_call`** | Who may delegate to whom. Hadley enforces it: an agent cannot reach anyone outside its list. |
@@ -216,7 +228,7 @@ can always pass a run number explicitly.
 
 | Command | What it does |
 |---|---|
-| `hadley init [dir] [-t minimal\|coding] [-g TASK] [--plan FILE] [--no-input]` | Create `.hadley/hadley.yaml` (Mother only by default), ask for the task and an optional plan, and start. `--no-input` only creates the file |
+| `hadley init [dir] [-t coding\|research] [-g TASK] [--plan FILE] [--no-input]` | Create `.hadley/hadley.yaml`, ask for the task and an optional plan, and start: plan, then team, then work. `-t` puts a ready-made team in the file; `--no-input` only creates the file |
 | `hadley validate [dir]` | Check the project file, show the agent tree, and check Claude Code and MCP variables |
 | `hadley run [dir] [-g TASK] [-d] [--plan FILE] [--from-plan]` | Start a run. `-g` overrides `goal:`, `-d` hands it to the service, `--plan` starts from your own plan, `--from-plan` carries out `.hadley/plan.md` (both count as approved) |
 | `hadley plan [run]` | Show Mother's plan |
@@ -314,7 +326,7 @@ Node.js (`npx`).
 | `effort` | your Claude Code default | `low`, `medium`, `high`, `xhigh` or `max`. |
 | `context_window` | Claude Code default | `auto` or a token count of 100000 or more. Sets when the agent compacts (summarises) its context. |
 | `skills` | – | Skill folders (each with a `SKILL.md`), as a path or `{path, purpose}`. Paths are relative to `.hadley/`. |
-| `can_call` | – | Agents this one may delegate to. A shared callee is fine; cycles are allowed and are limited by `max_depth`. |
+| `can_call` | – | Agents this one may delegate to. A shared callee is fine; cycles are allowed and are limited by `max_depth`. Mother must have at least one: she never works alone. |
 | `mcp` | – | MCP servers from `mcp_servers` this agent gets. |
 | `inherit_mcp` | `false` | Also load your own Claude Code MCP servers and claude.ai connectors (Gmail, Drive, …). |
 | `permission_mode` | Claude Code default | `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`. |

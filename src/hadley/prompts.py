@@ -5,7 +5,8 @@ from __future__ import annotations
 from .config import HADLEY_DIR, Project
 
 
-def system_prompt(project: Project, agent_name: str) -> str:
+def system_prompt(project: Project, agent_name: str, planning: bool = False) -> str:
+    """`planning`: Mother plans before her team is chosen; she gets no team section yet."""
     a = project.agents[agent_name]
     is_root = agent_name == project.root
     parts = [
@@ -20,7 +21,7 @@ def system_prompt(project: Project, agent_name: str) -> str:
     if a.skills:
         lines = [f"- {s.path.rstrip('/').split('/')[-1]}" + (f": {s.purpose}" if s.purpose else "") for s in a.skills]
         parts.append("Skills you have:\n" + "\n".join(lines))
-    if a.can_call:
+    if a.can_call and not planning:
         team = "\n".join(f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in a.can_call)
         parts.append(
             "## Your team\n"
@@ -37,7 +38,23 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "- Everyone works in the same working directory, so files written by one agent are "
             "visible to the next."
         )
-    if is_root:
+    if is_root and planning:
+        parts.append(
+            "## Plan first\n"
+            "Right now you only plan. Your team is chosen after the user approves your plan, so do "
+            "not start the work. Look at the working directory if it helps, ask the user with "
+            "`ask_user` if something essential is unclear, then write the plan with `plan_write`: a "
+            "few lines on the approach and a checklist of steps. Name the kind of work in each step "
+            "(design, build, test, review…) but no agents yet. Hadley then pauses for the user's "
+            "approval and the team; end your turn after writing the plan."
+        )
+    elif is_root:
+        parts.append(
+            "## You lead; your team does the work\n"
+            "Do not do the work yourself (no writing code, documents or research of your own): hand "
+            "every piece of it to your team with `delegate`. Your job is to plan, delegate, check the "
+            "results (you may read files and run quick checks) and decide the next step."
+        )
         plan = (
             "## Your plan\n"
             "You own the plan. Keep it with the `plan_read` and `plan_write` tools: a few lines on the "
@@ -49,7 +66,7 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "The plan and the files in the working directory are the record of what is done, not your "
             "memory: whenever you are unsure what comes next, call `plan_read` first."
         )
-        if project.plan_approval:
+        if project.plan_approval and not planning:
             plan += (
                 "\n\nThis project requires the user's approval of the plan: write it with "
                 "`plan_write` before doing or delegating any work. Hadley then pauses the run until "
@@ -99,6 +116,27 @@ def resume_after_interrupt(is_root: bool) -> str:
     if is_root:
         text += " Read your plan with `plan_read` first."
     return text
+
+
+def team_ready(project: Project) -> str:
+    team = "\n".join(
+        f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in project.agents[project.root].can_call
+    )
+    return (
+        "[Hadley] The user approved your plan and chose your team:\n"
+        f"{team}\n\n"
+        "Read the plan with `plan_read` and assign each step to the right agent: write the plan "
+        "again with `plan_write`, with the agent's name on every step, e.g. '- [ ] Build the "
+        "terrain (Ash)'. Then end your turn: the user confirms who does what before the work "
+        "starts. Do not delegate yet. From then on the team does the work; you plan, delegate, "
+        "check and report."
+    )
+
+
+ASSIGNMENTS_CONFIRMED = (
+    "[Hadley] The user confirmed who does which step. They may have edited the plan, so read it "
+    "with `plan_read` and follow that version. Start delegating."
+)
 
 
 PLAN_APPROVED = (

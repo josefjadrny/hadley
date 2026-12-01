@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import paths, project_files, prompts
 from .config import Project, Skill, mcp_launch_config, parse_project
-from .mcp_server import tools_for
+from .mcp_server import NOT_READY, TEAM_REASON, tools_for
 from .providers import AgentSpec, Outcome, get_provider
 from .store import JOB_FINAL, Job, Run, Store
 
@@ -213,6 +213,11 @@ class Engine:
             return
         if run.status == "queued":
             self.store.update_run(run.id, status="running")
+        if run.team_state == "planning" and run.plan_state in ("approved", "active"):
+            # the plan is approved but nobody has chosen the team yet: wait for the user
+            self.store.update_run(run.id, status="paused", paused_until=None, pause_reason=TEAM_REASON)
+            self._log(run, None, "info", TEAM_REASON)
+            return
 
         jobs = self.store.jobs_for_run(run.id)
         root = jobs[0]
@@ -298,7 +303,10 @@ class Engine:
         agent = project.agents[job.agent]
         hadley_dir = project_files.hadley_dir_of(run)
         skill_dirs = [(hadley_dir / s.path).resolve() for s in agent.skills if isinstance(s, Skill)]
-        tools = tools_for(job.parent_id is None, agent.can_call, project.interactive)
+        is_root = job.parent_id is None
+        planning = is_root and run.team_state == "planning"
+        no_delegate = is_root and run.team_state in NOT_READY
+        tools = tools_for(is_root, [] if no_delegate else agent.can_call, project.interactive)
         server = None
         if tools:
             server = {
@@ -312,7 +320,7 @@ class Engine:
         return AgentSpec(
             name=job.agent,
             agent=agent,
-            system_prompt=prompts.system_prompt(project, job.agent),
+            system_prompt=prompts.system_prompt(project, job.agent, planning=planning),
             workdir=Path(run.workdir),
             skill_dirs=skill_dirs,
             plugin_dir=build_plugin_dir(run.id, job.agent, skill_dirs),
@@ -324,7 +332,33 @@ class Engine:
             env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)},
         )
 
+    def _notes_for_mother(self, run: Run) -> list[str]:
+        """Apply the user's decisions since Mother's last turn; return what to tell her, in order."""
+        notes = []
+        r = self.store.get_run(run.id)
+        if r.team_state == "assigning" and r.plan_state == "approved":
+            # the user confirmed who does which step: the work starts
+            notes.append(prompts.ASSIGNMENTS_CONFIRMED)
+            self.store.update_run(r.id, plan_state="active", team_state="ready")
+        elif r.plan_state == "approved":
+            # the user approved Mother's plan (maybe after editing it)
+            notes.append(prompts.PLAN_APPROVED)
+            self.store.update_run(r.id, plan_state="active")
+        if r.team_state == "chosen":
+            # the user chose Mother's team after approving the plan: introduce it
+            notes.append(prompts.team_ready(parse_project(r.config)))
+            self.store.update_run(r.id, team_state="assigning")
+        if r.answer is not None:
+            # the user answered Mother's question
+            notes.append(prompts.user_answered(r.question or "", r.answer))
+            self.store.update_run(r.id, question=None, answer=None)
+        return notes
+
     async def _run_job(self, run: Run, job: Job) -> None:
+        # first move Mother's run state on (what the user decided while she waited), so her
+        # tools and instructions below match it, and collect what she needs to be told
+        notes = self._notes_for_mother(run) if job.parent_id is None else []
+        run = self.store.get_run(run.id)
         project = parse_project(run.config)
         try:
             spec = self._spec(run, project, job)
@@ -340,16 +374,7 @@ class Engine:
         else:
             # a fresh session; resume_note holds the task plus a hand-off after a context overflow
             resume, session_id, prompt = False, str(uuid.uuid4()), job.resume_note or job.task
-
-        fresh = self.store.get_run(run.id)
-        if job.parent_id is None and fresh.plan_state == "approved":
-            # the user approved Mother's plan (maybe after editing it): tell her first
-            prompt = prompts.PLAN_APPROVED + "\n\n" + prompt
-            self.store.update_run(run.id, plan_state="active")
-        if job.parent_id is None and fresh.answer is not None:
-            # the user answered Mother's question: hand her the answer
-            prompt = prompts.user_answered(fresh.question or "", fresh.answer) + "\n\n" + prompt
-            self.store.update_run(run.id, question=None, answer=None)
+        prompt = "\n\n".join([*notes, prompt])
 
         self.store.update_job(
             job.id,

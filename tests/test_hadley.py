@@ -37,6 +37,7 @@ def project_dict(**over):
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HADLEY_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("FAKE_CLAUDE_STATE", str(tmp_path / "fake"))
+    monkeypatch.setenv("HADLEY_DELEGATE_POLL", "0.1")  # the real 2 s wait only slows the tests down
     wrapper = tmp_path / "claude"
     wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
@@ -44,7 +45,7 @@ def env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def make_run(tmp_path, goal, **over):
+def make_run(tmp_path, goal, team_state="ready", **over):
     store = Store()
     (tmp_path / ".hadley").mkdir(exist_ok=True)
     pf = tmp_path / ".hadley" / "hadley.yaml"
@@ -57,6 +58,7 @@ def make_run(tmp_path, goal, **over):
         goal=goal,
         workdir=str(tmp_path / "ws"),
         root_agent=p.root,
+        team_state=team_state,
     )
     return store, run
 
@@ -113,7 +115,9 @@ def test_command_line_building():
                     "context_window": 200000,
                     "permission_mode": "bypassPermissions",
                     "allowed_tools": ["Bash"],
-                }
+                    "can_call": ["coder"],
+                },
+                "coder": {"purpose": "code"},
             }
         )
     )
@@ -309,16 +313,16 @@ def test_skills_plugin_dir(env, tmp_path):
     assert build_plugin_dir(1, "x", []) is None
 
 
-@pytest.mark.parametrize("template", ["minimal", "coding"])
+@pytest.mark.parametrize("template", ["coding", "research"])
 def test_init_templates_are_valid(template):
     import yaml
 
-    from hadley.config import TEMPLATES
+    from hadley.config import BASE_TEMPLATE, TEMPLATES
 
     p = parse_project(yaml.safe_load(TEMPLATES[template].format(name="x")))
-    assert p.root == "mother"
-    if template == "minimal":
-        assert list(p.agents) == ["mother"] and not p.agents["mother"].can_call
+    assert p.root == "mother" and len(p.agents["mother"].can_call) == 3
+    base = parse_project(yaml.safe_load(BASE_TEMPLATE.format(name="x")))
+    assert not base.has_team and any("no team yet" in w for w in base.warnings())
 
 
 # ---- aliases ------------------------------------------------------------------
@@ -345,7 +349,7 @@ def test_explicit_alias_is_kept_and_skipped_in_pool():
 
 
 def test_alias_pool_overflows_with_suffix():
-    agents = {"mother": {"purpose": "m"}} | {f"a{i}": {"purpose": "x"} for i in range(9)}
+    agents = {"mother": {"purpose": "m", "can_call": ["a0"]}} | {f"a{i}": {"purpose": "x"} for i in range(9)}
     p = parse_project(project_dict(agents=agents))
     aliases = [a.alias for a in p.agents.values()]
     assert len(set(aliases)) == len(aliases)
@@ -450,13 +454,14 @@ def test_init_creates_hadley_folder_and_asks_before_dropping(env, monkeypatch):
     assert res.exit_code == 0 and "Nothing changed" in res.output and "plan.md" in res.output
     assert (hd / "plan.md").exists()
 
-    res = CliRunner().invoke(app, ["init", str(proj), "-t", "coding"], input="y\n")
+    res = CliRunner().invoke(app, ["init", str(proj), "-t", "research"], input="y\n")
     assert res.exit_code == 0
     assert not (hd / "plan.md").exists()
-    assert "coder:" in (hd / "hadley.yaml").read_text()
+    assert "researcher:" in (hd / "hadley.yaml").read_text()
 
-    res = CliRunner().invoke(app, ["init", str(proj), "--force"])
-    assert res.exit_code == 0 and "coder:" not in (hd / "hadley.yaml").read_text()
+    res = CliRunner().invoke(app, ["init", str(proj), "--force"])  # no team yet: chosen after the plan
+    assert res.exit_code == 0
+    assert not parse_project(__import__("yaml").safe_load((hd / "hadley.yaml").read_text())).has_team
 
 
 def test_find_project_walks_up(env, monkeypatch):
@@ -669,7 +674,7 @@ async def test_no_questions_when_not_interactive(env):
 def test_fill_template():
     from hadley.config import TEMPLATES, fill_template
 
-    text = fill_template(TEMPLATES["minimal"].format(name="x"), goal="Build it.\nWith tests.", plan_approval=True)
+    text = fill_template(TEMPLATES["coding"].format(name="x"), goal="Build it.\nWith tests.", plan_approval=True)
     p = parse_project(__import__("yaml").safe_load(text))
     assert p.goal == "Build it.\nWith tests.\n" and p.plan_approval and p.interactive
 
@@ -682,7 +687,7 @@ def test_init_asks_for_the_task_and_starts(env, monkeypatch):
     res = _cli(["init", str(d)], env, monkeypatch, input="solo task from init\n\n")
     assert res.exit_code == 0, res.output
     p = parse_project(__import__("yaml").safe_load((d / ".hadley" / "hadley.yaml").read_text()))
-    assert p.goal.strip() == "solo task from init" and p.plan_approval
+    assert p.goal.strip() == "solo task from init" and p.plan_approval and not p.has_team
     r = Store().list_runs(limit=1)[0]
     assert r.status == "done" and r.goal == "solo task from init"
 
@@ -694,13 +699,17 @@ def test_init_with_own_plan(env, monkeypatch):
     mine = env / "my-plan.md"
     mine.write_text("- [ ] step one\n- [ ] step two\n")
     d = env / "proj"
-    res = _cli(["init", str(d)], env, monkeypatch, input=f"\n{mine}\n")
+    res = _cli(
+        ["init", str(d)], env, monkeypatch, input=f"\n{mine}\n2\ny\n"
+    )  # no task, my plan, team: Mother specifies, accept
     assert res.exit_code == 0, res.output
     r = Store().list_runs(limit=1)[0]
     assert (d / ".hadley" / "runs" / str(r.id) / "plan.md").read_text().startswith("- [ ] step one")
-    assert r.goal == cli.PLAN_GOAL and r.plan_state == "active" and r.status == "done"
+    assert r.goal == cli.PLAN_GOAL and r.team_state == "assigning" and r.status == "done"
     first = [c for c in calls(env) if c["agent"] == "mother"][0]
-    assert "given you a plan" in first["prompt"]
+    assert "given you a plan" in first["prompt"] and "chose your team" in first["prompt"]
+    assert "mcp__hadley__delegate" not in first["allowed"]  # not before the assignments are confirmed
+    assert parse_project(__import__("yaml").safe_load((d / ".hadley" / "hadley.yaml").read_text())).has_team
 
 
 def test_init_without_terminal_only_creates_the_file(env, monkeypatch):
@@ -712,7 +721,7 @@ def test_init_without_terminal_only_creates_the_file(env, monkeypatch):
 
 def test_run_with_own_plan_file(env, monkeypatch):
     d = env / "proj"
-    assert _cli(["init", str(d), "--goal", "build it"], env, monkeypatch).exit_code == 0
+    assert _cli(["init", str(d), "--goal", "build it", "-t", "coding"], env, monkeypatch).exit_code == 0
     mine = env / "p.md"
     mine.write_text("- [ ] do the thing\n")
     res = _cli(["run", "-d", "--plan", str(mine)], d, monkeypatch)
@@ -723,7 +732,7 @@ def test_run_with_own_plan_file(env, monkeypatch):
 
 def test_answer_command(env, monkeypatch):
     d = env / "proj"
-    assert _cli(["init", str(d), "--goal", "x"], env, monkeypatch).exit_code == 0
+    assert _cli(["init", str(d), "--goal", "x", "-t", "coding"], env, monkeypatch).exit_code == 0
     assert _cli(["run", "-d"], d, monkeypatch).exit_code == 0
     store = Store()
     r = store.list_runs(limit=1)[0]
@@ -752,3 +761,80 @@ def test_finished_run_moves_its_plan_to_the_archive(env):
     store.update_run(run.id, status="failed", error="boom")
     project_files.archive_run(store.get_run(run.id))
     assert (env / ".hadley" / "plan.md").exists()  # kept: a failed run can be continued
+
+
+async def test_mother_plans_first_and_gets_her_team_after(env):
+    store, run = make_run(env, "PLAN - [ ] build it|- [ ] test it\nDELEGATE coder go", team_state="planning")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.plan_state == "pending" and "choose the team" in r.pause_reason
+    first = [c for c in calls(env) if c["agent"] == "mother"][0]
+    assert "mcp__hadley__delegate" not in first["allowed"]
+
+    # approved plan but no team yet: the run keeps waiting
+    store.update_run(run.id, plan_state="approved", status="running")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "paused"
+
+    # the user chose the team (what `hadley resume` / `hadley run` do): Mother hears about it
+    store.update_run(run.id, team_state="chosen", plan_state=None, status="running")
+    await drive(store, run.id)
+    last = [c for c in calls(env) if c["agent"] == "mother"][-1]
+    assert "chose your team" in last["prompt"] and "mcp__hadley__delegate" not in last["allowed"]
+    assert store.get_run(run.id).team_state == "assigning"
+
+
+async def test_assigned_plan_is_confirmed_before_the_work(env):
+    store, run = make_run(env, "PLAN - [ ] build it (Ash)\nDELEGATE coder go", team_state="chosen")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.plan_state == "pending" and "assigned the steps" in r.pause_reason
+    first = [c for c in calls(env) if c["agent"] == "mother"][0]
+    assert "chose your team" in first["prompt"] and "mcp__hadley__delegate" not in first["allowed"]
+
+    store.update_run(run.id, plan_state="approved", status="running")  # the user confirms
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    assert r.team_state == "ready" and r.plan_state == "active"
+    last = [c for c in calls(env) if c["agent"] == "mother"][-1]
+    assert "confirmed who does which step" in last["prompt"] and "mcp__hadley__delegate" in last["allowed"]
+
+
+async def test_no_delegating_while_planning(env):
+    store, run = make_run(env, "DELEGATE coder sneaky", team_state="planning")
+    await drive(store, run.id)
+    assert "no delegate tool" in store.get_run(run.id).result
+
+
+def test_detached_run_needs_a_team(env, monkeypatch):
+    d = env / "proj"
+    assert _cli(["init", str(d), "-g", "x"], env, monkeypatch).exit_code == 0
+    res = _cli(["run", "-d"], d, monkeypatch)
+    assert res.exit_code == 1 and "no team yet" in res.output
+    assert _cli(["init", str(d), "-g", "x", "-t", "coding", "--force"], env, monkeypatch).exit_code == 0
+    assert _cli(["run", "-d"], d, monkeypatch).exit_code == 0
+
+
+def test_team_step_i_specify_the_team(env, monkeypatch):
+    import hadley.cli as cli
+    from hadley.config import TEMPLATES
+    from hadley.team import replace_agents
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+
+    def fake_editor(path):  # the user writes a team into hadley.yaml
+        coding = TEMPLATES["coding"].format(name="x")
+        path.write_text(replace_agents(path.read_text(), coding[coding.index("agents:") :]))
+        return True
+
+    monkeypatch.setattr(cli, "_edit_file", fake_editor)
+    mine = env / "plan.md"
+    mine.write_text("- [ ] build\n")
+    d = env / "proj"
+    # task, my plan, team: Enter = I'll specify (editor), then accept the team shown
+    res = _cli(["init", str(d)], env, monkeypatch, input=f"make it\n{mine}\n\ny\n")
+    assert res.exit_code == 0, res.output
+    assert "This team will carry out the plan" in res.output and "coder" in res.output
+    r = Store().list_runs(limit=1)[0]
+    assert r.status == "done" and parse_project(r.config).has_team

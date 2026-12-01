@@ -45,8 +45,37 @@ async def call_tool(mcp_config: dict, tool: str, args: dict) -> str:
         return "".join(getattr(c, "text", "") for c in res.content)
 
 
+TEAM = """```yaml
+agents:
+  mother:
+    purpose: Lead the game build.
+    model: opus
+    effort: high
+    can_call: [builder, checker{extra_call}]
+  builder:
+    purpose: Build the game.
+    model: sonnet
+    effort: medium
+  checker:
+    purpose: Test the game in a browser.
+    model: sonnet
+    effort: medium
+{extra}```"""
+
+
+def propose_team(prompt):
+    """Answer `hadley init`'s "let Mother propose a team" call."""
+    changed = "wants changes" in prompt
+    extra = "  sound-designer:\n    purpose: Make the sounds.\n    model: sonnet\n" if changed else ""
+    text = TEAM.format(extra_call=", sound-designer" if changed else "", extra=extra)
+    out({"type": "result", "subtype": "success", "is_error": False, "result": text})
+
+
 def main():
     prompt = sys.stdin.read()
+    if "HADLEY_TEAM_PROPOSAL" in prompt:
+        propose_team(prompt)
+        return
     sid = arg("--resume") or arg("--session-id")
     resumed = "--resume" in sys.argv
     sysprompt = arg("--append-system-prompt") or ""
@@ -67,6 +96,7 @@ def main():
             "mcp": sorted(servers),
             "mcp_configs": servers,
             "strict_mcp": "--strict-mcp-config" in sys.argv,
+            "allowed": arg("--allowedTools") or "",
         }
         fh.write(json.dumps(record) + "\n")
 

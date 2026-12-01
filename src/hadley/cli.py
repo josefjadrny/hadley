@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import signal
 import sys
 import time
@@ -13,6 +15,7 @@ import typer
 
 from . import __version__, paths, project_files, prompts
 from .config import (
+    BASE_TEMPLATE,
     GOAL_PLACEHOLDER,
     HADLEY_DIR,
     TEMPLATES,
@@ -243,13 +246,20 @@ def _run_engine_foreground(run_id: int, lock=None) -> None:
                 continue
         elif r.plan_state == "pending":
             text = project_files.plan_for_run(r) or "(empty plan)"
-            typer.secho("\nMother's plan:\n", bold=True)
+            assigning = r.team_state == "assigning"
+            typer.secho("\nWho does what:\n" if assigning else "\nMother's plan:\n", bold=True)
             typer.echo(text.rstrip())
             typer.echo()
-            if _confirm("Approve this plan and start the work?", default=True):
+            if _confirm("Start the work with this plan?" if assigning else "Approve this plan?", default=True):
                 _approve_plan(store, r)
+                r = store.get_run(run_id)
+                if r.team_state == "planning" and not _team_step(store, r):
+                    break
                 store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
                 continue
+        elif r.team_state == "planning" and r.plan_state in ("approved", "active") and _team_step(store, r):
+            store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
+            continue
         break
     _print_summary(store.get_run(run_id))
 
@@ -271,6 +281,13 @@ def _print_summary(run: Run) -> None:
     elif _open_question(run):
         _show_question(run)
         typer.echo('answer with: hadley answer "…"   (or `hadley answer` to type it)')
+    elif run.team_state == "planning" and run.status == "paused":
+        typer.echo("Mother's plan is ready. In a terminal, approve it and choose the team with:")
+        typer.echo(f"  hadley resume {run.id}")
+    elif run.plan_state == "pending" and run.team_state == "assigning":
+        typer.echo("Mother assigned the steps to her team:")
+        typer.echo(f"  hadley plan {run.id}      see who does what (edit .hadley/plan.md if you like)")
+        typer.echo(f"  hadley resume {run.id}    confirm, and the work starts")
     elif run.plan_state == "pending":
         typer.echo("Mother's plan is ready for your review:")
         typer.echo(f"  hadley plan {run.id}      read it (edit .hadley/plan.md if you like)")
@@ -286,8 +303,12 @@ def _print_summary(run: Run) -> None:
 def init(
     directory: Path = typer.Argument(Path("."), help="Project folder (default: the current folder)."),
     name: str | None = typer.Option(None, help="Project name (default: folder name)."),
-    template: str = typer.Option(
-        "minimal", "--template", "-t", help=f"Starter tree: {', '.join(TEMPLATES)}. minimal = Mother only."
+    template: str | None = typer.Option(
+        None,
+        "--template",
+        "-t",
+        help=f"Start with a ready-made team: {', '.join(TEMPLATES)}. Without it, you choose the team "
+        "after Mother's plan.",
     ),
     force: bool = typer.Option(False, "--force", help="Replace an existing .hadley/ folder without asking."),
     goal: str | None = typer.Option(None, "--goal", "-g", help="The task for Mother (asked for if left out)."),
@@ -297,7 +318,7 @@ def init(
     no_input: bool = typer.Option(False, "--no-input", help="Don't ask anything; just create the file."),
 ):
     """Create .hadley/hadley.yaml in a project folder and hand Mother the task."""
-    if template not in TEMPLATES:
+    if template is not None and template not in TEMPLATES:
         _err(f"unknown template '{template}' (choose from: {', '.join(TEMPLATES)})")
     directory = directory.expanduser().resolve()
     hd = directory / HADLEY_DIR
@@ -334,7 +355,8 @@ def init(
 
     directory.mkdir(parents=True, exist_ok=True)
     project_name = name or directory.name
-    text = fill_template(TEMPLATES[template].format(name=project_name), goal=goal, plan_approval=approval)
+    base = (TEMPLATES[template] if template else BASE_TEMPLATE).format(name=project_name)
+    text = fill_template(base, goal=goal, plan_approval=approval)
     f = project_files.init_project(directory, text, wipe=True)
     if plan_file is not None:
         project_files.write_plan(f.parent, plan_file.expanduser().read_text())
@@ -351,6 +373,121 @@ def init(
         typer.echo("Next: write your task under `goal:`, then run `hadley validate` and `hadley run`.")
     else:
         typer.echo("Start with: hadley run" + (" --from-plan" if plan_file is not None else ""))
+
+
+def _with_timer(text: str, work):
+    """Run `work()` while showing how long it has been running (in a terminal)."""
+    import threading
+
+    done = threading.Event()
+    start = time.time()
+
+    def tick():
+        while not done.wait(1):
+            s = int(time.time() - start)
+            typer.secho(f"\r{text}… {s // 60}:{s % 60:02d}", fg=typer.colors.CYAN, nl=False)
+
+    typer.echo()
+    typer.secho(f"{text}…", fg=typer.colors.CYAN, nl=False)
+    ticker = threading.Thread(target=tick, daemon=True)
+    if _interactive():
+        ticker.start()
+    try:
+        return work()
+    finally:
+        done.set()
+        typer.echo()
+
+
+def _proposed_team(r: Run, project_text: str) -> str | None:
+    """Mother proposes the team for her approved plan; the user approves it or asks for changes.
+    Returns the agents block, or None if the user gives up on her proposal."""
+    from .team import TeamError, propose
+
+    plan = project_files.plan_for_run(r) or ""
+    block = feedback = None
+    while True:
+        try:
+            block, project = _with_timer(
+                "Mother is putting a team together for the plan",
+                lambda fb=feedback, prev=block: propose(
+                    r.goal, plan, project_text, Path(r.workdir), feedback=fb, previous=prev
+                ),
+            )
+        except TeamError as e:
+            typer.secho(str(e), fg=typer.colors.RED)
+            return None
+        typer.secho("\nMother's team:\n", bold=True)
+        for line in project.tree_lines():
+            typer.echo("  " + line)
+        typer.echo()
+        if _confirm("Use this team?", default=True):
+            return block
+        feedback = _ask("What should change? (Enter: go back)")
+        if not feedback:
+            return None
+
+
+def _edit_file(path: Path) -> bool:
+    """Open `path` in the user's editor. False if there is no editor to open."""
+    import shlex
+    import shutil
+    import subprocess
+
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    cmd = shlex.split(editor) if editor else next(([e] for e in ("nano", "vim", "vi") if shutil.which(e)), None)
+    if not cmd:
+        typer.secho(f"No editor found (set $EDITOR). Edit {path} yourself, then run `hadley resume`.", fg="yellow")
+        return False
+    subprocess.call([*cmd, str(path)])
+    return True
+
+
+def _team_step(store: Store, r: Run) -> bool:
+    """After the plan: who carries it out? Show the project's team, or let the user write one or
+    Mother propose one. Saves it in hadley.yaml and in the run. False if no team was chosen."""
+    import yaml
+
+    from .team import replace_agents
+
+    path = Path(r.project_path)
+    while True:
+        try:
+            project = parse_project(yaml.safe_load(path.read_text()))
+            problem = None
+        except Exception as e:  # the user's edit may have broken the file
+            project, problem = None, str(e)
+        if problem:
+            typer.secho(f"\n{path} has a problem: {problem}", fg=typer.colors.RED)
+        elif project.has_team:
+            typer.secho("\nThis team will carry out the plan:\n", bold=True)
+            for line in project.tree_lines():
+                typer.echo("  " + line)
+            typer.echo()
+            if _confirm("Use this team?", default=True):
+                break
+        typer.echo("\nWho should carry out the plan?")
+        typer.echo("  1) I'll specify the team (opens hadley.yaml in your editor)")
+        typer.echo("  2) Mother specifies the team")
+        picked = _ask("Team [1-2, Enter = 1]") or "1"
+        if picked == "1":
+            if not _edit_file(path):
+                return False
+        elif picked == "2":
+            block = _proposed_team(r, path.read_text())
+            if block is not None:
+                path.write_text(replace_agents(path.read_text(), block))
+                project = parse_project(yaml.safe_load(path.read_text()))
+                break
+        else:
+            typer.secho("choose 1 or 2", fg=typer.colors.RED)
+    # plan_state goes back to None: Mother writes the assigned plan, and the user confirms it
+    store.update_run(
+        r.id, config_json=json.dumps(project.model_dump(mode="json")), team_state="chosen", plan_state=None
+    )
+    names = ", ".join(project.label(n) for n in project.agents[project.root].can_call)
+    store.add_event(r.id, None, "info", f"team chosen: {names}")
+    return True
 
 
 def _mcp_env_problems(p) -> list[str]:
@@ -449,6 +586,13 @@ def run(
         plan_path.replace(plan_path.with_name("plan.previous.md"))
         typer.echo("starting with a fresh plan (the previous one is in .hadley/plan.previous.md;")
         typer.echo("use --from-plan to continue from a plan instead)")
+    # in a terminal, Mother plans first and you choose her team after the plan
+    planning = not detach and _interactive()
+    if not planning and not p.has_team:
+        _err(
+            "Mother has no team yet. Run `hadley run` in a terminal to choose it after her plan, "
+            "or add agents to her can_call in the project file."
+        )
     lp.workdir.mkdir(parents=True, exist_ok=True)
     r, _ = store.create_run(
         name=p.name,
@@ -459,10 +603,18 @@ def run(
         root_agent=p.root,
         root_task=prompts.from_plan(text) if from_plan else None,
         plan_state="active" if from_plan else None,
+        team_state="planning" if planning else "ready",
     )
     # claim the run at once, so a running service does not pick it up first
     lock = None if detach else try_lock(paths.run_lock_path(r.id))
     typer.secho(f"run {r.id} created for project '{p.name}' (workdir {lp.workdir})", fg=typer.colors.CYAN)
+    if planning and from_plan and not _team_step(store, r):
+        # the plan is given: the team comes next, before any work
+        store.update_run(r.id, status="paused", pause_reason="choose the team: hadley resume")
+        if lock:
+            lock.close()
+        _print_summary(store.get_run(r.id))
+        return
     if detach:
         if not daemon_running():
             typer.secho(
@@ -596,6 +748,21 @@ def resume(
             raise typer.Exit(0)
     if r.plan_state == "pending":
         _approve_plan(store, r)
+        r = store.get_run(r.id)
+    if r.team_state == "planning" and r.plan_state in ("approved", "active"):
+        if _interactive():
+            if not _team_step(store, r):
+                raise typer.Exit(0)
+        else:
+            lp = load_project(Path(r.project_path).parent.parent)
+            if not lp.project.has_team:
+                _err("choose Mother's team first: run `hadley resume` in a terminal, or add agents to her can_call")
+            store.update_run(
+                r.id,
+                config_json=json.dumps(lp.project.model_dump(mode="json")),
+                team_state="chosen",
+                plan_state=None,
+            )
     store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
     store.add_event(r.id, None, "info", "resumed by user")
     if detach or daemon_running() or run_claimed(r.id):
