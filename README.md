@@ -1,18 +1,12 @@
 <div align="center">
 
-<pre>
-██╗  ██╗  █████╗  ██████╗  ██╗      ███████╗ ██╗   ██╗
-██║  ██║ ██╔══██╗ ██╔══██╗ ██║      ██╔════╝ ╚██╗ ██╔╝
-███████║ ███████║ ██║  ██║ ██║      █████╗    ╚████╔╝
-██╔══██║ ██╔══██║ ██║  ██║ ██║      ██╔══╝     ╚██╔╝
-██║  ██║ ██║  ██║ ██████╔╝ ███████╗ ███████╗    ██║
-╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═════╝  ╚══════╝ ╚══════╝    ╚═╝
-    ·  A G E N T   C O L O N Y   C O N T R O L  ·
-</pre>
+<img src="docs/assets/hadley-banner.svg" width="100%" alt="Hadley: agent colony control, a multi-agent orchestrator for Claude Code">
+
+# Hadley
 
 ### Hand a big task to a crew of AI agents. Then go to sleep.
 
-*Mother plans. The androids work. Nobody needs to watch.*
+*Mother plans. The androids hunt the bugs 👾. Nobody needs to watch.*
 
 [![CI](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml/badge.svg)](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -37,9 +31,10 @@
 ▌─────────────────────────────────────────────────────────────────────────────
 ```
 
-Hadley runs a lead agent, **Mother**, and the specialist agents she delegates to. They keep
-working for hours, through usage limits and reboots, and the whole crew is defined in one YAML
-file you can share. Named after Hadley's Hope, the colony in *Aliens*. Agents get android names
+**Hadley is a multi-agent orchestrator for [Claude Code](https://code.claude.com).** It runs a
+lead agent, **Mother**, and the specialist agents she delegates to, unattended. They keep working
+for hours, through usage limits and reboots, and the whole crew is defined in one YAML file you
+can share. Named after Hadley's Hope, the colony in *Aliens*. Agents get android names
 from the films unless you give them your own.
 
 #### Mission log
