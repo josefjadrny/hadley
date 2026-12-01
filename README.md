@@ -35,7 +35,9 @@ uv tool install git+https://github.com/<owner>/hadley     # or: pipx install git
 hadley doctor
 ```
 
-From a checkout: `uv tool install .` (or `pip install -e '.[dev]'` for development).
+From a checkout: `uv tool install --editable .`. An editable install follows the checkout, so a
+`git pull` is all you need to update. A plain `uv tool install .` copies the code; update it
+with `uv tool install --force .` (or `uv tool upgrade hadley` when installed from git).
 
 ## Quick start
 
