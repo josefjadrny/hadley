@@ -9,6 +9,7 @@
 *Mother plans. The androids hunt the bugs 👾. Nobody needs to watch.*
 
 [![CI](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml/badge.svg)](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/hadley)](https://pypi.org/project/hadley/)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
@@ -95,12 +96,19 @@ Requirements: Python 3.10+ and [Claude Code](https://code.claude.com), signed in
 once and log in).
 
 ```bash
-uv tool install git+https://github.com/josefjadrny/hadley    # or: pipx install git+https://github.com/josefjadrny/hadley
-hadley doctor                                          # checks that everything is in place
+uv tool install hadley      # or: pipx install hadley
+hadley doctor               # checks that everything is in place
 ```
 
 <details>
-<summary>Installing from a local checkout, and updating</summary>
+<summary>Updating, and installing the latest code from GitHub</summary>
+
+```bash
+uv tool upgrade hadley                                       # newest release from PyPI
+uv tool install git+https://github.com/josefjadrny/hadley    # latest unreleased code from main
+```
+
+From a local checkout (for development):
 
 ```bash
 git clone https://github.com/josefjadrny/hadley && cd hadley
@@ -109,7 +117,6 @@ uv tool install --editable .      # follows the checkout: `git pull` is all you 
 
 - A non-editable install (`uv tool install .`) copies the code. Update it with
   `uv tool install --force .`.
-- When installed from git, update with `uv tool upgrade hadley`.
 - `hadley version` prints the installed version.
 
 </details>
@@ -411,8 +418,13 @@ uv venv && uv pip install -e '.[dev]'
 
 **Adding a provider** (OpenAI, Gemini, another CLI, …): implement the `Provider` protocol in
 [`src/hadley/providers/base.py`](src/hadley/providers/base.py), a `run` coroutine that returns
-an `Outcome` (`done`, `limit` with a reset time, or `error`), and register it in
-[`providers/__init__.py`](src/hadley/providers/__init__.py).
+an `Outcome` (`done`, `limit` with a reset time, `context` when the conversation outgrew the
+model, or `error`), and register it in [`providers/__init__.py`](src/hadley/providers/__init__.py).
+
+**Releasing:** bump `__version__` in [`src/hadley/__init__.py`](src/hadley/__init__.py), commit,
+then `git tag vX.Y.Z && git push origin vX.Y.Z`. The
+[publish workflow](.github/workflows/publish.yml) checks the tag matches the version, builds the
+package and uploads it to PyPI.
 
 ## Roadmap
 
