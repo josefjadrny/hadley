@@ -32,14 +32,19 @@ class EngineLocked(RuntimeError):
     pass
 
 
-def acquire_engine_lock():
-    """Only one engine may run per HADLEY_HOME. Returns an open file holding the lock."""
-    fh = open(paths.engine_lock_path(), "a+")  # noqa: SIM115 - held open for the engine's lifetime
+# Locks are flock()s on files, so they vanish when their process dies.
+# - one lock per run: whoever holds it (the daemon or a foreground `hadley run`) works on
+#   that run. Several engines can run side by side, each on different runs.
+# - one daemon lock: only one background service per HADLEY_HOME.
+
+
+def try_lock(path: Path):
+    fh = open(path, "a+")  # noqa: SIM115 - held open for as long as the lock is needed
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fh.close()
-        raise EngineLocked("another Hadley engine (daemon or `hadley run`) is already running") from None
+        return None
     fh.seek(0)
     fh.truncate()
     fh.write(str(os.getpid()))
@@ -47,13 +52,30 @@ def acquire_engine_lock():
     return fh
 
 
-def engine_running() -> bool:
-    try:
-        fh = acquire_engine_lock()
-    except EngineLocked:
+def _is_locked(path: Path) -> bool:
+    if not path.exists():
+        return False
+    fh = try_lock(path)
+    if fh is None:
         return True
     fh.close()
     return False
+
+
+def acquire_daemon_lock():
+    fh = try_lock(paths.daemon_lock_path())
+    if fh is None:
+        raise EngineLocked("the Hadley service (`hadley daemon`) is already running")
+    return fh
+
+
+def daemon_running() -> bool:
+    return _is_locked(paths.daemon_lock_path())
+
+
+def run_claimed(run_id: int) -> bool:
+    """Is some Hadley process working on this run right now?"""
+    return _is_locked(paths.run_lock_path(run_id))
 
 
 def build_plugin_dir(run_id: int, agent_name: str, skills: list[Path]) -> Path | None:
@@ -95,6 +117,7 @@ class Engine:
         poll: float = 1.0,
         limit_grace: float = 60.0,
         retry_backoff: float = 10.0,
+        run_lock=None,
     ):
         self.store = store or Store()
         self.only_run = only_run
@@ -105,6 +128,9 @@ class Engine:
         self.retry_backoff = retry_backoff
         self.tasks: dict[int, asyncio.Task] = {}
         self.task_run: dict[int, int] = {}
+        self.run_locks: dict[int, object] = {}  # runs this engine works on
+        if run_lock is not None and only_run is not None:
+            self.run_locks[only_run] = run_lock  # claimed by the caller before the run was visible
         self._stopping = False
 
     # ---- main loop -------------------------------------------------------
@@ -112,10 +138,13 @@ class Engine:
     async def serve(self) -> None:
         try:
             while not self._stopping:
-                runs = self._runs()
+                runs = [r for r in self._runs() if self._claim(r.id)]
+                if self.only_run is not None and self.stop_when_idle and self._runs() and not runs:
+                    break  # another process works on this run
                 for run in runs:
                     self._tick(run)
                 self._reap_inactive()
+                self._release_finished()
                 if self.stop_when_idle and not runs and not self.tasks:
                     break
                 if self.only_run is not None and self.stop_when_idle:
@@ -136,6 +165,25 @@ class Engine:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for fh in self.run_locks.values():
+            fh.close()
+        self.run_locks.clear()
+
+    def _claim(self, run_id: int) -> bool:
+        if run_id in self.run_locks:
+            return True
+        fh = try_lock(paths.run_lock_path(run_id))
+        if fh is None:
+            return False
+        self.run_locks[run_id] = fh
+        return True
+
+    def _release_finished(self) -> None:
+        busy = set(self.task_run.values())
+        for run_id in list(self.run_locks):
+            run = self.store.get_run(run_id)
+            if run_id not in busy and (run is None or run.status in ("done", "failed", "cancelled")):
+                self.run_locks.pop(run_id).close()
 
     def _runs(self) -> list[Run]:
         if self.only_run is not None:

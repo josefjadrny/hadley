@@ -25,8 +25,12 @@ def db_path() -> Path:
     return home() / "hadley.db"
 
 
-def engine_lock_path() -> Path:
-    return home() / "engine.lock"
+def daemon_lock_path() -> Path:
+    return home() / "daemon.lock"
+
+
+def run_lock_path(run_id: int) -> Path:
+    return run_dir(run_id) / "lock"
 
 
 def run_dir(run_id: int) -> Path:

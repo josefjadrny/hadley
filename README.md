@@ -53,6 +53,12 @@ ready-made software team (Mother, coder, reviewer, tester), use `hadley init my-
 
 Press Ctrl-C at any time. State is saved, and `hadley resume` continues in the same sessions.
 
+**Projects are folders.** Each folder with a `hadley.yaml` is a project, and you can have as many
+as you like. Inside a project folder, `run`, `status`, `logs`, `pause` and `resume` work on that
+project (`status --all` lists every project). Different projects can run at the same time, in
+several terminals or through the service. One project folder runs one task at a time, because
+two runs in the same workdir would overwrite each other's files.
+
 To let runs continue in the background and after reboots:
 
 ```bash
@@ -71,7 +77,7 @@ run `sudo loginctl enable-linger $USER`.
 | `hadley init [dir] [-t minimal\|coding]` | Create a starter `hadley.yaml` (Mother only by default) |
 | `hadley validate [path]` | Validate a project file and show its agent tree |
 | `hadley run [path] [-g GOAL] [-d]` | Start a run (foreground, or `-d` for the service) |
-| `hadley status [run]` | List runs, or show one run's job tree |
+| `hadley status [run] [-a]` | List this folder's runs (`-a`: all projects), or show one run's job tree |
 | `hadley logs [run] [-f]` | Show or follow what agents did |
 | `hadley pause [run]` / `resume [run]` | Pause or resume (resume also retries a failed run) |
 | `hadley cancel run` | Cancel a run |

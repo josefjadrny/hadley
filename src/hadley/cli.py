@@ -12,7 +12,7 @@ import typer
 
 from . import __version__, paths
 from .config import DEFAULT_FILENAME, GOAL_PLACEHOLDER, TEMPLATES, load_project, parse_project
-from .engine import Engine, EngineLocked, acquire_engine_lock, engine_running
+from .engine import Engine, EngineLocked, acquire_daemon_lock, daemon_running, run_claimed, try_lock
 from .providers import get_provider
 from .store import JOB_FINAL, Job, Run, Store
 
@@ -54,16 +54,56 @@ def _store() -> Store:
     return Store()
 
 
+def _here() -> Path | None:
+    """The project file in the current folder, if there is one."""
+    f = Path.cwd() / DEFAULT_FILENAME
+    return f.resolve() if f.is_file() else None
+
+
+def _runs_in_scope(store: Store, all_projects: bool = False, limit: int = 20) -> tuple[list[Run], Path | None]:
+    """Runs of the project in the current folder, or of all projects when outside one."""
+    here = None if all_projects else _here()
+    runs = store.list_runs(limit=100_000 if here else limit)
+    if here:
+        runs = [r for r in runs if Path(r.project_path) == here][:limit]
+    return runs, here
+
+
 def _resolve_run(store: Store, run_id: int | None) -> Run:
     if run_id is None:
-        runs = store.list_runs(limit=1)
+        runs, here = _runs_in_scope(store, limit=1)
         if not runs:
-            _err("no runs yet (start one with `hadley run`)")
+            _err(f"no runs yet for {here.parent}" if here else "no runs yet (start one with `hadley run`)")
         return runs[0]
     run = store.get_run(run_id)
     if not run:
         _err(f"run {run_id} not found")
     return run
+
+
+def _follow(store: Store, r: Run, lines: int = 200, follow: bool = True) -> None:
+    agents = _job_names(store, r)
+    last = 0
+    for e in store.tail_events(r.id, lines):
+        _fmt_event(e.kind, e.text, agents.get(e.job_id))
+        last = e.id
+    if not follow:
+        return
+    try:
+        while True:
+            evs = store.events(r.id, after_id=last)
+            if evs:
+                agents = _job_names(store, r)
+            for e in evs:
+                _fmt_event(e.kind, e.text, agents.get(e.job_id))
+                last = e.id
+            run_now = store.get_run(r.id)
+            if run_now.status in ("done", "failed", "cancelled") and not evs:
+                _print_summary(run_now)
+                return
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
 
 
 def _fmt_event(kind: str, text: str, agent: str | None) -> None:
@@ -94,14 +134,14 @@ def _echo(run: Run, job: Job | None, kind: str, text: str) -> None:
     _fmt_event(kind, text, alias_of(run, job.agent) if job else None)
 
 
-def _run_engine_foreground(run_id: int) -> None:
-    try:
-        lock = acquire_engine_lock()
-    except EngineLocked:
-        typer.echo(f"An engine is already running; it will process run {run_id}.")
-        typer.echo(f"Follow it with: hadley logs -f {run_id}")
+def _run_engine_foreground(run_id: int, lock=None) -> None:
+    lock = lock or try_lock(paths.run_lock_path(run_id))
+    if lock is None:
+        typer.echo(f"Run {run_id} is already being worked on by another Hadley process (e.g. the service).")
+        typer.echo("Following its log; Ctrl-C stops following, not the run.\n")
+        _follow(_store(), _store().get_run(run_id), lines=50)
         return
-    engine = Engine(only_run=run_id, stop_when_idle=True, echo=_echo)
+    engine = Engine(only_run=run_id, stop_when_idle=True, echo=_echo, run_lock=lock)
     loop = asyncio.new_event_loop()
 
     def _sigint(*_):
@@ -199,6 +239,13 @@ def run(
         if not ok:
             _err(msg)
     store = _store()
+    busy = [x for x in store.list_runs(active_only=True, limit=1000) if Path(x.workdir) == lp.workdir]
+    if busy:
+        b = busy[0]
+        _err(
+            f"run {b.id} ({b.status}) is still active in {lp.workdir}. Two runs in one workdir would "
+            f"overwrite each other's files. Wait for it, or stop it with `hadley cancel {b.id}`."
+        )
     lp.workdir.mkdir(parents=True, exist_ok=True)
     r, _ = store.create_run(
         name=p.name,
@@ -208,36 +255,45 @@ def run(
         workdir=str(lp.workdir),
         root_agent=p.root,
     )
+    # claim the run at once, so a running service does not pick it up first
+    lock = None if detach else try_lock(paths.run_lock_path(r.id))
     typer.secho(f"run {r.id} created for project '{p.name}' (workdir {lp.workdir})", fg=typer.colors.CYAN)
     if detach:
-        if not engine_running():
+        if not daemon_running():
             typer.secho(
-                "warning: no engine is running. Start one with `hadley service install` or `hadley daemon`.",
+                "warning: the service is not running. Start it with `hadley service install` or `hadley daemon`.",
                 fg=typer.colors.YELLOW,
             )
         typer.echo(f"queued. Follow with: hadley logs -f {r.id}")
         return
-    _run_engine_foreground(r.id)
+    _run_engine_foreground(r.id, lock)
 
 
 # ---- run control -----------------------------------------------------------
 
 
 @app.command()
-def status(run_id: int | None = typer.Argument(None, help="Run id (default: list runs).")):
-    """List runs, or show the job tree of one run."""
+def status(
+    run_id: int | None = typer.Argument(None, help="Run id (default: list runs)."),
+    all_projects: bool = typer.Option(False, "--all", "-a", help="List runs of all projects."),
+):
+    """List runs (of the project in this folder, or all), or show one run's job tree."""
     store = _store()
     if run_id is None:
-        runs = store.list_runs(limit=20)
+        runs, here = _runs_in_scope(store, all_projects)
+        if here:
+            typer.secho(f"runs of {here.parent} (use --all for every project)\n", dim=True)
         if not runs:
             typer.echo("no runs yet")
         for r in runs:
             extra = ""
             if r.status == "paused" and r.paused_until:
                 extra = f" until {time.strftime('%H:%M', time.localtime(r.paused_until))} ({r.pause_reason})"
+            if r.status in ("queued", "running", "paused") and not run_claimed(r.id):
+                extra += f"  ⚠ nothing is working on it: hadley resume {r.id}"
             started = time.strftime("%Y-%m-%d %H:%M", time.localtime(r.created_at))
             typer.echo(f"{STATUS_ICONS.get(r.status, '?')} {r.id:>4}  {r.status:<9}{extra}  {started}  {r.name}")
-        typer.echo(f"\nengine: {'running' if engine_running() else 'not running'}")
+        typer.echo(f"\nservice: {'running' if daemon_running() else 'not running'}")
         return
     r = _resolve_run(store, run_id)
     typer.secho(f"run {r.id} · {r.name} · {r.status}", bold=True)
@@ -278,29 +334,7 @@ def logs(
 ):
     """Show what the agents of a run have been doing."""
     store = _store()
-    r = _resolve_run(store, run_id)
-    agents = _job_names(store, r)
-    last = 0
-    for e in store.tail_events(r.id, lines):
-        _fmt_event(e.kind, e.text, agents.get(e.job_id))
-        last = e.id
-    if not follow:
-        return
-    try:
-        while True:
-            evs = store.events(r.id, after_id=last)
-            if evs:
-                agents = _job_names(store, r)
-            for e in evs:
-                _fmt_event(e.kind, e.text, agents.get(e.job_id))
-                last = e.id
-            run_now = store.get_run(r.id)
-            if run_now.status in ("done", "failed", "cancelled") and not evs:
-                _print_summary(run_now)
-                return
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
+    _follow(store, _resolve_run(store, run_id), lines=lines, follow=follow)
 
 
 @app.command()
@@ -330,7 +364,7 @@ def resume(
             _err(f"run {r.id} is {r.status}")
     store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
     store.add_event(r.id, None, "info", "resumed by user")
-    if detach or engine_running():
+    if detach or daemon_running() or run_claimed(r.id):
         typer.echo(f"run {r.id} resumed. Follow with: hadley logs -f {r.id}")
         return
     _run_engine_foreground(r.id)
@@ -373,7 +407,7 @@ def cancel(run_id: int = typer.Argument(..., help="Run id.")):
 def daemon():
     """Run the engine in the foreground for all runs (what the service runs)."""
     try:
-        lock = acquire_engine_lock()
+        lock = acquire_daemon_lock()
     except EngineLocked as e:
         _err(str(e))
     engine = Engine(
@@ -437,7 +471,7 @@ def doctor():
     ok, msg = get_provider("claude-code").check()
     typer.secho(("✓ " if ok else "✗ ") + msg, fg=typer.colors.GREEN if ok else typer.colors.RED)
     typer.echo(f"✓ state directory: {paths.home()}")
-    typer.echo("✓ engine is running" if engine_running() else "· engine is not running")
+    typer.echo("✓ service is running" if daemon_running() else "· service is not running")
     typer.echo(f"· python {sys.version.split()[0]}, hadley {__version__}")
 
 

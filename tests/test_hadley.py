@@ -311,3 +311,62 @@ async def test_delegate_by_alias(env):
     assert [j.agent for j in store.jobs_for_run(run.id)] == ["mother", "coder"]
     texts = [e.text for e in store.events(run.id)]
     assert any("→ Ash (coder)" in t for t in texts)
+
+
+# ---- several projects / engines ----------------------------------------------------
+
+
+async def test_two_engines_work_on_different_runs_in_parallel(env):
+    s1, r1 = make_run(env, "solo one")
+    s2, r2 = make_run(env, "solo two")
+    await asyncio.gather(drive(s1, r1.id), drive(s2, r2.id))
+    assert s1.get_run(r1.id).status == "done" and s2.get_run(r2.id).status == "done"
+
+
+async def test_engine_skips_run_claimed_by_another_process(env):
+    from hadley import paths
+    from hadley.engine import run_claimed, try_lock
+
+    store, run = make_run(env, "solo")
+    lock = try_lock(paths.run_lock_path(run.id))
+    assert run_claimed(run.id)
+    await drive(store, run.id, timeout=10)  # returns at once: someone else owns the run
+    assert store.get_run(run.id).status == "queued"
+    lock.close()
+    assert not run_claimed(run.id)
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+
+
+def _cli(args, cwd, monkeypatch):
+    from typer.testing import CliRunner
+
+    from hadley.cli import app
+
+    monkeypatch.chdir(cwd)
+    return CliRunner().invoke(app, args)
+
+
+def test_run_refuses_busy_workdir_and_status_is_scoped_to_folder(env, monkeypatch):
+    a, b = env / "proj-a", env / "proj-b"
+    for d in (a, b):
+        assert _cli(["init", str(d)], env, monkeypatch).exit_code == 0
+        (d / "hadley.yaml").write_text((d / "hadley.yaml").read_text().replace("Describe what you want done.", "x"))
+    store = Store()
+    for d in (a, b):
+        p = parse_project(__import__("yaml").safe_load((d / "hadley.yaml").read_text()))
+        store.create_run(
+            name=d.name,
+            project_path=str((d / "hadley.yaml").resolve()),
+            config=p.model_dump(mode="json"),
+            goal="x",
+            workdir=str((d / "workspace").resolve()),
+            root_agent="mother",
+        )
+    res = _cli(["run", "-d"], a, monkeypatch)
+    assert res.exit_code == 1 and "still active" in res.output
+
+    res = _cli(["status"], a, monkeypatch)
+    assert "proj-a" in res.output and "proj-b" not in res.output
+    res = _cli(["status", "--all"], a, monkeypatch)
+    assert "proj-a" in res.output and "proj-b" in res.output

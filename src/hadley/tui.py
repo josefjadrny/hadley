@@ -11,7 +11,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, Tree
 
 from .cli import STATUS_ICONS, alias_of
-from .engine import engine_running
+from .engine import daemon_running, run_claimed
 from .store import Job, Run, Store
 
 STATUS_STYLE = {
@@ -92,7 +92,7 @@ class HadleyApp(App):
             self.select_run(runs[0].id)
         if runs:
             table.move_cursor(row=min(cursor, len(runs) - 1))
-        self.sub_title = "engine running" if engine_running() else "engine NOT running (hadley daemon)"
+        self.sub_title = "service running" if daemon_running() else "service not running (hadley service install)"
         self.refresh_run()
 
     def select_run(self, run_id: int) -> None:
@@ -174,10 +174,10 @@ class HadleyApp(App):
         if run and run.status == "paused":
             self.store.update_run(run.id, status="running", paused_until=None, pause_reason=None)
             self.store.add_event(run.id, None, "info", "resumed by user")
-            if engine_running():
+            if daemon_running() or run_claimed(run.id):
                 self.notify(f"run {run.id} resumed")
             else:
                 self.notify(
-                    "resumed, but no engine is running: start `hadley daemon` or `hadley service install`",
+                    f"resumed, but nothing is working on it: run `hadley resume {run.id}` or start the service",
                     severity="warning",
                 )
