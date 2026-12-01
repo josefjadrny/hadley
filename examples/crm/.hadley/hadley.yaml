@@ -24,6 +24,11 @@ defaults:
   # them run any command as your user: use a VM/container you trust.
   permission_mode: bypassPermissions
 
+mcp_servers:
+  playwright:              # a real browser for the tester (needs Node.js / npx)
+    command: npx
+    args: ["@playwright/mcp@latest"]
+
 limits:
   max_depth: 3
   max_jobs: 60
@@ -56,9 +61,10 @@ agents:
     can_call: [tester]
 
   tester:
-    purpose: Run the test suite and exercise the app; report failures with exact commands and output.
+    purpose: Run the test suite and exercise the app in a browser; report failures with exact commands and output.
     model: sonnet
     effort: medium
+    mcp: [playwright]
 
   reviewer:
     purpose: Review the latest changes for bugs, security issues and design drift; approve or list fixes.

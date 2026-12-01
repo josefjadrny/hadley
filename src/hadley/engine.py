@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import paths, project_files, prompts
-from .config import Project, Skill, parse_project
+from .config import Project, Skill, mcp_launch_config, parse_project
 from .mcp_server import tools_for
 from .providers import AgentSpec, Outcome, get_provider
 from .store import JOB_FINAL, Job, Run, Store
@@ -301,6 +301,8 @@ class Engine:
                 "args": ["-m", "hadley", "mcp-serve", "--job", str(job.id)],
                 "env": {"HADLEY_HOME": str(paths.home())},
             }
+        environ = paths.mcp_environ()
+        own_servers = {name: mcp_launch_config(name, project.mcp_servers[name], environ) for name in agent.mcp}
         return AgentSpec(
             name=job.agent,
             agent=agent,
@@ -310,6 +312,8 @@ class Engine:
             plugin_dir=build_plugin_dir(run.id, job.agent, skill_dirs),
             mcp_server=server,
             mcp_tools=tools,
+            mcp_servers=own_servers,
+            inherit_mcp=agent.inherit_mcp,
             protected_dirs=[hadley_dir],
             env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)},
         )

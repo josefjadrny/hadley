@@ -55,7 +55,17 @@ def main():
         task_file.write_text(prompt)
     task = task_file.read_text()
     with (STATE / "calls.log").open("a") as fh:
-        fh.write(json.dumps({"agent": agent, "sid": sid, "resumed": resumed, "prompt": prompt}) + "\n")
+        servers = json.loads(arg("--mcp-config") or '{"mcpServers": {}}')["mcpServers"]
+        record = {
+            "agent": agent,
+            "sid": sid,
+            "resumed": resumed,
+            "prompt": prompt,
+            "mcp": sorted(servers),
+            "mcp_configs": servers,
+            "strict_mcp": "--strict-mcp-config" in sys.argv,
+        }
+        fh.write(json.dumps(record) + "\n")
 
     out({"type": "system", "subtype": "init", "session_id": sid})
 

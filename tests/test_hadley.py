@@ -91,6 +91,10 @@ def test_config_defaults_and_tree():
         {"agents": {"mother": {"purpose": "x", "can_call": ["mother"]}}},
         {"agents": {"mother": {"purpose": "x", "context_window": 5000}}},
         {"agents": {"mother": {"purpose": "x", "unknown_field": 1}}},
+        {"agents": {"mother": {"purpose": "x", "mcp": ["nope"]}}},
+        {"mcp_servers": {"hadley": {"command": "x"}}},
+        {"mcp_servers": {"web": {"type": "http"}}},
+        {"mcp_servers": {"local": {"args": ["x"]}}},
     ],
 )
 def test_config_rejects(bad):
@@ -491,3 +495,102 @@ def test_from_plan_prompt_and_resume_notes():
     assert "plan_write" in prompts.system_prompt(p, "mother")
     child = prompts.system_prompt(p, "coder")
     assert "plan_write" not in child and ".hadley/" in child
+
+
+# ---- MCP servers ------------------------------------------------------------------
+
+
+def mcp_project(**agents_extra):
+    d = project_dict()
+    d["mcp_servers"] = {
+        "browser": {"command": "npx", "args": ["@playwright/mcp@latest"], "env": {"TOKEN": "${FAKE_TOKEN}"}},
+        "web": {
+            "type": "http",
+            "url": "https://example.test/mcp",
+            "headers": {"Authorization": "Bearer ${FAKE_TOKEN}"},
+        },
+    }
+    d["agents"]["coder"]["mcp"] = ["browser", "web"]
+    for name, extra in agents_extra.items():
+        d["agents"][name].update(extra)
+    return d
+
+
+def test_mcp_launch_config_fills_env():
+    from hadley.config import MissingEnv, mcp_launch_config
+
+    p = parse_project(mcp_project())
+    cfg = mcp_launch_config("browser", p.mcp_servers["browser"], {"FAKE_TOKEN": "t0k"})
+    assert cfg == {"type": "stdio", "command": "npx", "args": ["@playwright/mcp@latest"], "env": {"TOKEN": "t0k"}}
+    web = mcp_launch_config("web", p.mcp_servers["web"], {"FAKE_TOKEN": "t0k"})
+    assert web["headers"]["Authorization"] == "Bearer t0k"
+    with pytest.raises(MissingEnv, match="FAKE_TOKEN"):
+        mcp_launch_config("web", p.mcp_servers["web"], {})
+
+
+def test_env_file_supplies_missing_variables(env, monkeypatch):
+    from hadley import paths
+
+    monkeypatch.delenv("FAKE_TOKEN", raising=False)
+    paths.env_file().write_text("# comment\nexport FAKE_TOKEN='from-file'\nOTHER=1\n")
+    assert paths.mcp_environ()["FAKE_TOKEN"] == "from-file"
+    monkeypatch.setenv("FAKE_TOKEN", "from-shell")
+    assert paths.mcp_environ()["FAKE_TOKEN"] == "from-shell"  # the real environment wins
+
+
+def test_command_isolates_mcp_by_default():
+    from hadley.providers.base import AgentSpec
+
+    p = parse_project(mcp_project())
+    base = dict(name="coder", system_prompt="S", workdir=Path("."))
+    spec = AgentSpec(agent=p.agents["coder"], mcp_servers={"browser": {"type": "stdio", "command": "npx"}}, **base)
+    cmd = ClaudeCodeProvider("claude").build_command(spec, session_id="s", resume=False)
+    assert "--strict-mcp-config" in cmd
+    assert "browser" in json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]
+    assert "mcp__browser" in cmd[cmd.index("--allowedTools") + 1]
+
+    spec = AgentSpec(agent=p.agents["coder"], inherit_mcp=True, **base)
+    assert "--strict-mcp-config" not in ClaudeCodeProvider("claude").build_command(spec, session_id="s", resume=False)
+
+
+async def test_each_agent_gets_only_its_servers(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TOKEN", "t0k")
+    d = mcp_project(tester={"inherit_mcp": True})
+    d["agents"]["coder"]["can_call"] = ["tester"]
+    store = Store()
+    pf = env / ".hadley" / "hadley.yaml"
+    pf.parent.mkdir(exist_ok=True)
+    pf.write_text("x")
+    p = parse_project(d)
+    run, _ = store.create_run(
+        name="demo",
+        project_path=str(pf),
+        config=p.model_dump(mode="json"),
+        goal="DELEGATE coder DELEGATE tester check",
+        workdir=str(env),
+        root_agent="mother",
+    )
+    # the coder's task is "DELEGATE tester check": it hands work on to the tester
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    by_agent = {c["agent"]: c for c in calls(env)}
+    assert by_agent["mother"]["mcp"] == ["hadley"] and by_agent["mother"]["strict_mcp"]
+    assert by_agent["coder"]["mcp"] == ["browser", "hadley", "web"] and by_agent["coder"]["strict_mcp"]
+    assert by_agent["coder"]["mcp_configs"]["browser"]["env"]["TOKEN"] == "t0k"
+    assert by_agent["tester"]["mcp"] == [] and not by_agent["tester"]["strict_mcp"]  # inherits the user's
+
+
+def test_run_refuses_when_mcp_env_missing(env, monkeypatch):
+    monkeypatch.delenv("FAKE_TOKEN", raising=False)
+    proj = env / "p"
+    assert _cli(["init", str(proj), "--force"], env, monkeypatch).exit_code == 0
+    f = proj / ".hadley" / "hadley.yaml"
+    import yaml
+
+    data = yaml.safe_load(f.read_text())
+    data["goal"] = "x"
+    data["mcp_servers"] = {"web": {"type": "http", "url": "https://x.test", "headers": {"A": "${FAKE_TOKEN}"}}}
+    data["agents"]["mother"]["mcp"] = ["web"]
+    f.write_text(yaml.safe_dump(data))
+    res = _cli(["run", "-d"], proj, monkeypatch)
+    assert res.exit_code == 1 and "FAKE_TOKEN" in res.output

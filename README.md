@@ -199,6 +199,15 @@ defaults:                      # applied to every agent unless the agent overrid
   provider: claude-code
   permission_mode: bypassPermissions
 
+mcp_servers:                   # MCP servers agents may use (each agent picks its own below)
+  playwright:
+    command: npx
+    args: ["@playwright/mcp@latest"]
+  tracker:
+    type: http                   # stdio (default), http or sse
+    url: https://tracker.example.com/mcp
+    headers: {Authorization: "Bearer ${TRACKER_TOKEN}"}   # ${VAR}: from your environment
+
 limits:
   max_depth: 4                 # how deep delegation may go below Mother
   max_jobs: 100                # agent jobs per run
@@ -228,7 +237,8 @@ agents:
   reviewer:
     purpose: Review changes; approve or list required fixes.
   tester:
-    purpose: Run the tests and report failures.
+    purpose: Test the app in a real browser and report failures.
+    mcp: [playwright]            # only the tester gets a browser
 ```
 
 A full working example is in [`examples/crm/.hadley`](examples/crm/.hadley). Try it with
@@ -248,15 +258,24 @@ A full working example is in [`examples/crm/.hadley`](examples/crm/.hadley). Try
 | `context_window` | Claude Code default | `auto` or a token count of 100000 or more. Sets when the agent compacts (summarises) its context. |
 | `skills` | – | Skill folders (each with a `SKILL.md`), as a path or `{path, purpose}`. Paths are relative to `.hadley/`. |
 | `can_call` | – | Agents this one may delegate to. A shared callee is fine; cycles are allowed and are limited by `max_depth`. |
+| `mcp` | – | MCP servers from `mcp_servers` this agent gets. |
+| `inherit_mcp` | `false` | Also load your own Claude Code MCP servers and claude.ai connectors (Gmail, Drive, …). |
 | `permission_mode` | Claude Code default | `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`. |
 | `allowed_tools` / `disallowed_tools` | – | Tool rules passed to Claude Code, e.g. `"Bash(git *)"`. |
 
 Notes:
 
 - `defaults` is merged into every agent, and an agent's own value wins.
-- Agents also load your normal Claude Code setup: user-level settings, skills, plugins, MCP
-  servers, and any `CLAUDE.md` in the workdir or its parent folders. Hadley adds each agent's own
-  skills on top.
+- **MCP servers are isolated per agent.** An agent gets only the servers in its `mcp` list, plus
+  Hadley's own tools. Your personal MCP servers and claude.ai connectors are left out unless the
+  agent sets `inherit_mcp: true`. So a shared project brings its servers along, and no agent can
+  reach your mail unless you allow it.
+- `${VAR}` in MCP server settings is read from the environment. The background service doesn't see
+  your shell's variables, so put them in Hadley's `env` file (see [Configuration](#configuration)).
+  `hadley validate` and `hadley run` report missing variables.
+- Agents also load your normal Claude Code setup: user-level settings, skills, plugins, and any
+  `CLAUDE.md` in the workdir or its parent folders. Hadley adds each agent's own skills on top.
+  Skills are copied for each agent, so an agent sees only its own.
 - `hadley run` refuses to start while `goal` is still the placeholder text from `hadley init`.
 
 </details>
@@ -322,6 +341,8 @@ Hadley is a local tool. You run it on your own machine, with your own account.
 - **`.hadley/` is kept away from agents.** Agents are told not to touch it, and Claude Code
   permission rules block the file tools (Read, Edit, Write) there. That prevents accidents, but a
   shell command could still reach the folder. Only a sandbox gives hard isolation.
+- **Agents only get the MCP servers you give them.** Your own servers and connected accounts
+  (mail, drive, calendar) stay out of reach unless an agent sets `inherit_mcp: true`.
 - **⚠ Agents act as your user.** Unattended agents can't answer permission prompts, so the
   starter file uses `permission_mode: bypassPermissions`, which lets agents run any command your
   user can. Run Hadley in a VM, a container or a dedicated user account, or narrow it down with
@@ -335,6 +356,10 @@ Hadley is an independent open-source project, not affiliated with or endorsed by
 |---|---|---|
 | `HADLEY_HOME` | `~/.local/share/hadley` (Linux) · `~/Library/Application Support/hadley` (macOS) | Where state lives: database, logs, per-run files |
 | `HADLEY_CLAUDE_BIN` | `claude` | Path to the Claude Code binary |
+
+**`$HADLEY_HOME/env`** (optional): `KEY=VALUE` lines with variables for `${VAR}` in MCP server
+settings, for the background service in particular. Variables set in your environment take
+precedence. The file is outside your projects, so secrets never end up in `.hadley/`.
 
 ## Development
 

@@ -12,7 +12,16 @@ from pathlib import Path
 import typer
 
 from . import __version__, paths, project_files, prompts
-from .config import GOAL_PLACEHOLDER, HADLEY_DIR, TEMPLATES, find_project_file, load_project, parse_project
+from .config import (
+    GOAL_PLACEHOLDER,
+    HADLEY_DIR,
+    TEMPLATES,
+    MissingEnv,
+    find_project_file,
+    load_project,
+    mcp_launch_config,
+    parse_project,
+)
 from .engine import Engine, EngineLocked, acquire_daemon_lock, daemon_running, run_claimed, try_lock
 from .providers import get_provider
 from .store import JOB_FINAL, Job, Run, Store
@@ -218,6 +227,17 @@ def init(
     typer.echo("     or commit it to share the team and the plan.")
 
 
+def _mcp_env_problems(p) -> list[str]:
+    environ = paths.mcp_environ()
+    problems = []
+    for name in sorted({m for a in p.agents.values() for m in a.mcp}):
+        try:
+            mcp_launch_config(name, p.mcp_servers[name], environ)
+        except MissingEnv as e:
+            problems.append(str(e))
+    return problems
+
+
 @app.command()
 def validate(path: Path | None = typer.Argument(None, help="Project folder (default: this folder or a parent).")):
     """Check the project file and show its agent tree."""
@@ -235,6 +255,8 @@ def validate(path: Path | None = typer.Argument(None, help="Project folder (defa
         typer.echo("  " + line)
     for w in p.warnings():
         typer.secho(f"warning: {w}", fg=typer.colors.YELLOW)
+    for problem in _mcp_env_problems(p):
+        typer.secho(f"✗ {problem} (set it, or add it to {paths.env_file()})", fg=typer.colors.RED)
     providers = {a.provider for a in p.agents.values()}
     for name in sorted(providers):
         try:
@@ -264,6 +286,9 @@ def run(
         ok, msg = get_provider(name).check()
         if not ok:
             _err(msg)
+    problems = _mcp_env_problems(p)
+    if problems:
+        _err("; ".join(problems) + f". Set them, or add them to {paths.env_file()}.")
     store = _store()
     busy = [x for x in store.list_runs(active_only=True, limit=1000) if Path(x.workdir) == lp.workdir]
     if busy:

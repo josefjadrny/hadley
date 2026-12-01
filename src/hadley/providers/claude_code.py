@@ -68,9 +68,15 @@ class ClaudeCodeProvider:
         if spec.system_prompt:
             cmd += ["--append-system-prompt", spec.system_prompt]
         allowed = list(a.allowed_tools)
+        servers = dict(spec.mcp_servers)
         if spec.mcp_server:
-            cmd += ["--mcp-config", json.dumps({"mcpServers": {"hadley": spec.mcp_server}})]
+            servers["hadley"] = spec.mcp_server
             allowed += spec.mcp_tools
+        allowed += [f"mcp__{name}" for name in spec.mcp_servers]  # all tools of the agent's servers
+        if servers:
+            cmd += ["--mcp-config", json.dumps({"mcpServers": servers})]
+        if not spec.inherit_mcp:
+            cmd.append("--strict-mcp-config")  # only the servers above, not the user's own
         if allowed:
             cmd += ["--allowedTools", ",".join(allowed)]
         denied = list(a.disallowed_tools) + self.protect_rules(spec.protected_dirs)

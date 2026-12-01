@@ -6,6 +6,8 @@ skill folders it references) to someone else and they get the exact same tree.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +47,65 @@ ANDROID_NAMES = [
 ROOT_ALIAS = "Mother"
 
 
+class McpServer(_Strict):
+    """An MCP server agents can use. `${VAR}` in any value is read from the environment."""
+
+    type: Literal["stdio", "http", "sse"] = "stdio"
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.type == "stdio" and not self.command:
+            raise ValueError("a stdio MCP server needs `command`")
+        if self.type in ("http", "sse") and not self.url:
+            raise ValueError(f"an {self.type} MCP server needs `url`")
+        return self
+
+
+RESERVED_MCP_NAMES = {"hadley"}
+_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class MissingEnv(ValueError):
+    pass
+
+
+def mcp_launch_config(name: str, server: McpServer, environ: Mapping[str, str]) -> dict:
+    """The server as a Claude Code MCP config entry, with ${VAR} filled in from `environ`."""
+    missing: list[str] = []
+
+    def fill(value: str) -> str:
+        def sub(m):
+            if m.group(1) not in environ:
+                missing.append(m.group(1))
+                return ""
+            return environ[m.group(1)]
+
+        return _VAR_RE.sub(sub, value)
+
+    if server.type == "stdio":
+        out = {
+            "type": "stdio",
+            "command": fill(server.command or ""),
+            "args": [fill(a) for a in server.args],
+            "env": {k: fill(v) for k, v in server.env.items()},
+        }
+    else:
+        out = {
+            "type": server.type,
+            "url": fill(server.url or ""),
+            "headers": {k: fill(v) for k, v in server.headers.items()},
+        }
+    if missing:
+        names = ", ".join(sorted(set(missing)))
+        raise MissingEnv(f"MCP server '{name}' needs environment variable(s) {names}, which are not set")
+    return out
+
+
 class Agent(_Strict):
     purpose: str = Field(description="What this agent is for. Shown to the agent and to its callers.")
     alias: str | None = Field(
@@ -62,6 +123,11 @@ class Agent(_Strict):
     )
     skills: list[str | Skill] = Field(default_factory=list)
     can_call: list[str] = Field(default_factory=list, description="Agents this agent may delegate to.")
+    mcp: list[str] = Field(default_factory=list, description="MCP servers (from mcp_servers) this agent gets.")
+    inherit_mcp: bool = Field(
+        default=False,
+        description="Also load your own Claude Code MCP servers and claude.ai connectors.",
+    )
     permission_mode: PermissionMode | None = None
     allowed_tools: list[str] = Field(default_factory=list)
     disallowed_tools: list[str] = Field(default_factory=list)
@@ -101,6 +167,7 @@ class Project(_Strict):
     root: str = Field(default="mother", description="The agent that receives the goal.")
     defaults: dict = Field(default_factory=dict, description="Default values applied to every agent.")
     limits: Limits = Field(default_factory=Limits)
+    mcp_servers: dict[str, McpServer] = Field(default_factory=dict)
     agents: dict[str, Agent]
 
     @model_validator(mode="before")
@@ -117,6 +184,9 @@ class Project(_Strict):
 
     @model_validator(mode="after")
     def _check_graph(self):
+        for server in self.mcp_servers:
+            if server in RESERVED_MCP_NAMES:
+                raise ValueError(f"MCP server name '{server}' is reserved for Hadley")
         if self.version != SCHEMA_VERSION:
             raise ValueError(f"unsupported project version {self.version} (expected {SCHEMA_VERSION})")
         if self.root not in self.agents:
@@ -124,6 +194,9 @@ class Project(_Strict):
         for name, agent in self.agents.items():
             if not name.replace("-", "").replace("_", "").isalnum():
                 raise ValueError(f"agent name '{name}' may only contain letters, digits, - and _")
+            for server in agent.mcp:
+                if server not in self.mcp_servers:
+                    raise ValueError(f"agent '{name}' uses MCP server '{server}', which is not under mcp_servers")
             for callee in agent.can_call:
                 if callee not in self.agents:
                     raise ValueError(f"agent '{name}' can_call unknown agent '{callee}'")
@@ -233,6 +306,8 @@ class Project(_Strict):
         def walk(name: str, prefix: str, last: bool, path: tuple[str, ...], top: bool) -> None:
             a = self.agents[name]
             meta = ", ".join(x for x in [a.model, a.effort] if x)
+            if a.mcp:
+                meta = ", ".join(x for x in [meta, "mcp: " + " ".join(a.mcp)] if x)
             label = self.label(name) + (f" [{meta}]" if meta else "") + f" - {a.purpose}"
             if top:
                 lines.append(label)
@@ -354,6 +429,15 @@ limits:
   max_jobs: 100
   retries: 2
   on_usage_limit: pause   # pause until the usage window resets, or: fail
+
+# MCP servers the agents can use. Each agent lists the ones it gets under `mcp:`.
+# Agents get only those (plus Hadley's own tools), not your personal Claude Code
+# servers and connectors, unless the agent sets `inherit_mcp: true`.
+# ${{VAR}} values are read from the environment (or from Hadley's env file).
+# mcp_servers:
+#   playwright:
+#     command: npx
+#     args: ["@playwright/mcp@latest"]
 """
 )
 
@@ -404,5 +488,6 @@ agents:
     purpose: Write and run tests for a described change and report failures precisely.
     model: sonnet
     effort: medium
+    # mcp: [playwright]   # e.g. let the tester drive a real browser (define it above)
 """,
 }

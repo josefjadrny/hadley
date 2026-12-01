@@ -43,3 +43,28 @@ def log_dir() -> Path:
     p = home() / "logs"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def env_file() -> Path:
+    """Optional KEY=VALUE file with variables for ${VAR} in MCP server settings.
+
+    Useful for the background service, which does not see your shell's variables.
+    Variables set in the real environment take precedence.
+    """
+    return home() / "env"
+
+
+def mcp_environ() -> dict[str, str]:
+    import os
+
+    values: dict[str, str] = {}
+    f = env_file()
+    if f.is_file():
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip().removeprefix("export ").strip()
+            values[key] = value.strip().strip("'\"")
+    return {**values, **os.environ}
