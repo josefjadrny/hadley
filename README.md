@@ -10,6 +10,10 @@ that you can share.
 ![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
 ![Linux | macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-lightgrey)
 
+[What it solves](#what-problem-does-it-solve) · [Install](#install) · [Quick start](#quick-start) ·
+[Core ideas](#core-ideas) · [Commands](#commands) · [Project file](#the-project-file) ·
+[How it works](#how-it-works) · [Safety](#accounts-terms-and-safety)
+
 ```text
 $ hadley run                                   # (output trimmed)
 run 3 created for project 'crm' (workdir ~/crm)
@@ -39,6 +43,7 @@ run 3 (crm): done
 | One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
+| Agents either have no tools, or all of your tools, including your mail. | Each agent gets only the MCP servers it needs: a browser for the tester, nothing extra for the coder. |
 | You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time, and approve before work starts if you like. |
 | Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
 
@@ -97,6 +102,8 @@ hadley run                    # starts working and streams what the agents do
 ```
 
 - **Want a ready-made software team** (Mother + coder, reviewer, tester)? Use `hadley init -t coding`.
+- **Want an agent to use a browser or another tool?** Add an MCP server under `mcp_servers` and
+  list it in that agent's `mcp`. See [the project file](#the-project-file).
 - **Want to check the plan before work starts?** Set `plan_approval: true`. Mother writes her plan
   and the run pauses. Read it with `hadley plan`, edit `.hadley/plan.md` if you like, and approve
   with `hadley resume`.
@@ -142,7 +149,7 @@ my-project/                 ← your project; the agents work here
 |---|---|
 | **Project** | A folder with a `.hadley/` inside. You can have as many as you like, and different projects can run at the same time. |
 | **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, and writes the final report. |
-| **Team** | The other agents, each with a purpose, model, effort, skills and permissions. |
+| **Team** | The other agents, each with a purpose, model, effort, skills, MCP servers and permissions. |
 | **Plan** | Mother's checklist of steps and who does them, kept in `.hadley/plan.md`. Only Mother can change it (other agents get no plan tools), and you can read or edit it. |
 | **`can_call`** | Who may delegate to whom. Hadley enforces it: an agent cannot reach anyone outside its list. |
 | **Run** | One execution of a project's task. It can be paused, resumed, retried or cancelled. One project runs one task at a time, because runs share the project's `workdir`. |
@@ -164,12 +171,12 @@ can always pass a run number explicitly.
 | Command | What it does |
 |---|---|
 | `hadley init [dir] [-t minimal\|coding] [--name N] [--force]` | Create `.hadley/hadley.yaml` (Mother only by default); asks before replacing an existing one |
-| `hadley validate [path]` | Check a project file, show its agent tree and check the provider |
+| `hadley validate [dir]` | Check the project file, show the agent tree, and check Claude Code and MCP variables |
 | `hadley run [dir] [-g TASK] [-d] [--from-plan]` | Start a run. `-g` overrides `goal:`, `-d` hands it to the service, `--from-plan` continues from the existing plan |
+| `hadley plan [run]` | Show Mother's plan |
 | `hadley status [run] [-a]` | List runs (`-a`: all projects), or show one run's job tree and cost |
 | `hadley logs [run] [-f] [-n N]` | Show the last N events; `-f` keeps following |
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
-| `hadley plan [run]` | Show Mother's plan |
 | `hadley resume [run] [-d]` | Resume a paused or interrupted run; approves a plan that's waiting; retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
 | `hadley tui [run]` | Live terminal dashboard |
@@ -182,8 +189,8 @@ can always pass a run number explicitly.
 
 ## The project file
 
-`.hadley/hadley.yaml`. A complete example with every option. Only `name`, `agents` and each agent's `purpose` are
-required; the rest have sensible defaults.
+The project file is `.hadley/hadley.yaml`. Here is an example with every option. Only `name`,
+`agents` and each agent's `purpose` are required; everything else has a sensible default.
 
 ```yaml
 version: 1
@@ -242,7 +249,8 @@ agents:
 ```
 
 A full working example is in [`examples/crm/.hadley`](examples/crm/.hadley). Try it with
-`cp -r examples/crm ~/crm && cd ~/crm && hadley run`.
+`cp -r examples/crm ~/crm && cd ~/crm && hadley run`. Its tester uses Playwright, which needs
+Node.js (`npx`).
 
 <details>
 <summary><b>Agent options reference</b></summary>
@@ -292,13 +300,14 @@ Notes:
               └─────┬─────┘                                    │
    starts the official `claude` CLI for each job (headless)    │
                     │                                          │
-   Mother ── delegate(agent, task) ──► Hadley MCP tool ────────┘
+   Mother ── delegate(agent, task) ──► Hadley's tools (MCP) ───┘
      ▲                                  records a child job, waits
      └────────── the child's report ◄── for it, returns its report
 ```
 
 1. **Each job is a Claude Code session.** Hadley starts the unmodified `claude` CLI with the
-   agent's model, effort, system prompt, skills and permissions, and reads its output stream.
+   agent's model, effort, system prompt, skills, MCP servers and permissions, and reads its
+   output stream.
 2. **Delegation is a tool.** Agents with a `can_call` list get one extra tool, `delegate`. It
    checks the rules, creates a child job and returns that agent's final report. The child sees
    only the task text, so agents are told to write self-contained tasks.
@@ -306,7 +315,9 @@ Notes:
    database. Each agent's conversation is saved by Claude Code itself.
 4. **Mother keeps the plan.** She gets two more tools, `plan_read` and `plan_write`, which store
    the plan in `.hadley/plan.md`. No other agent gets them.
-5. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
+5. **Each agent gets only its own tools.** It sees the MCP servers in its `mcp` list and its own
+   skills, and nothing from `.hadley/`.
+6. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
    report.
 
 ### What happens when…
@@ -381,6 +392,7 @@ an `Outcome` (`done`, `limit` with a reset time, or `error`), and register it in
 - [ ] More providers: Anthropic API, OpenAI, Gemini; other CLIs such as Codex and Gemini CLI
 - [ ] Web UI on top of the same state
 - [ ] Budgets per run and per agent; approval gates for risky actions
+- [ ] Moving a run to another machine (export / import)
 - [ ] Optional database backends (e.g. Postgres)
 
 ## License
