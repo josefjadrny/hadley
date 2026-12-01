@@ -5,6 +5,7 @@ Hadley runs a lead agent, *Mother*, and the specialists she delegates to. The te
 for hours, through usage limits and reboots, and the whole team is defined in one YAML file
 that you can share.
 
+[![CI](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml/badge.svg)](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
@@ -70,7 +71,7 @@ Requirements: Python 3.10+ and [Claude Code](https://code.claude.com), signed in
 once and log in).
 
 ```bash
-uv tool install git+https://github.com/OWNER/hadley    # or: pipx install git+https://github.com/OWNER/hadley
+uv tool install git+https://github.com/josefjadrny/hadley    # or: pipx install git+https://github.com/josefjadrny/hadley
 hadley doctor                                          # checks that everything is in place
 ```
 
@@ -78,7 +79,7 @@ hadley doctor                                          # checks that everything 
 <summary>Installing from a local checkout, and updating</summary>
 
 ```bash
-git clone https://github.com/OWNER/hadley && cd hadley
+git clone https://github.com/josefjadrny/hadley && cd hadley
 uv tool install --editable .      # follows the checkout: `git pull` is all you need to update
 ```
 
@@ -378,7 +379,7 @@ precedence. The file is outside your projects, so secrets never end up in `.hadl
 ## Development
 
 ```bash
-git clone https://github.com/OWNER/hadley && cd hadley
+git clone https://github.com/josefjadrny/hadley && cd hadley
 uv venv && uv pip install -e '.[dev]'
 .venv/bin/pytest                  # uses a fake `claude`, so no usage is spent
 .venv/bin/ruff check src tests
