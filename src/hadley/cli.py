@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import signal
 import sys
 import time
@@ -10,8 +11,8 @@ from pathlib import Path
 
 import typer
 
-from . import __version__, paths
-from .config import DEFAULT_FILENAME, GOAL_PLACEHOLDER, TEMPLATES, load_project, parse_project
+from . import __version__, paths, project_files, prompts
+from .config import GOAL_PLACEHOLDER, HADLEY_DIR, TEMPLATES, find_project_file, load_project, parse_project
 from .engine import Engine, EngineLocked, acquire_daemon_lock, daemon_running, run_claimed, try_lock
 from .providers import get_provider
 from .store import JOB_FINAL, Job, Run, Store
@@ -32,6 +33,7 @@ KIND_COLORS = {
     "done": typer.colors.GREEN,
     "error": typer.colors.RED,
     "limit": typer.colors.YELLOW,
+    "plan": typer.colors.GREEN,
     "info": typer.colors.YELLOW,
 }
 STATUS_ICONS = {
@@ -55,9 +57,11 @@ def _store() -> Store:
 
 
 def _here() -> Path | None:
-    """The project file in the current folder, if there is one."""
-    f = Path.cwd() / DEFAULT_FILENAME
-    return f.resolve() if f.is_file() else None
+    """The project file of the current folder or a parent (like git), if there is one."""
+    try:
+        return find_project_file(None)
+    except FileNotFoundError:
+        return None
 
 
 def _runs_in_scope(store: Store, all_projects: bool = False, limit: int = 20) -> tuple[list[Run], Path | None]:
@@ -167,6 +171,10 @@ def _print_summary(run: Run) -> None:
         typer.echo(run.result)
     elif run.status == "failed" and run.error:
         typer.echo(run.error)
+    elif run.plan_state == "pending":
+        typer.echo("Mother's plan is ready for your review:")
+        typer.echo(f"  hadley plan {run.id}      read it (edit .hadley/plan.md if you like)")
+        typer.echo(f"  hadley resume {run.id}    approve it and continue")
     elif run.status in ("running", "queued", "paused"):
         typer.echo(f"continue with: hadley resume {run.id}")
 
@@ -176,36 +184,53 @@ def _print_summary(run: Run) -> None:
 
 @app.command()
 def init(
-    directory: Path = typer.Argument(Path("."), help="Where to create hadley.yaml."),
+    directory: Path = typer.Argument(Path("."), help="Project folder (default: the current folder)."),
     name: str | None = typer.Option(None, help="Project name (default: folder name)."),
     template: str = typer.Option(
         "minimal", "--template", "-t", help=f"Starter tree: {', '.join(TEMPLATES)}. minimal = Mother only."
     ),
-    force: bool = typer.Option(False, help="Overwrite an existing hadley.yaml."),
+    force: bool = typer.Option(False, "--force", help="Replace an existing .hadley/ folder without asking."),
 ):
-    """Create a starter hadley.yaml (by default with Mother only)."""
+    """Create .hadley/hadley.yaml in a project folder (by default with Mother only)."""
     if template not in TEMPLATES:
         _err(f"unknown template '{template}' (choose from: {', '.join(TEMPLATES)})")
+    directory = directory.expanduser().resolve()
+    hd = directory / HADLEY_DIR
+    existing = project_files.describe_existing(directory)
+    if hd.exists():
+        store = _store()
+        active = [r for r in store.list_runs(active_only=True, limit=1000) if Path(r.project_path).parent == hd]
+        if active:
+            _err(f"run {active[0].id} of this project is still active. Cancel it first: hadley cancel {active[0].id}")
+        if not force:
+            typer.echo(f"{hd} already exists:")
+            for item in existing or ["(empty)"]:
+                typer.echo(f"  - {item}")
+            if not typer.confirm("Drop it and start a new project? Everything listed above is deleted.", default=False):
+                typer.echo("Nothing changed.")
+                raise typer.Exit(0)
     directory.mkdir(parents=True, exist_ok=True)
-    f = directory / DEFAULT_FILENAME
-    if f.exists() and not force:
-        _err(f"{f} already exists (use --force to overwrite)")
-    project_name = name or directory.resolve().name
-    f.write_text(TEMPLATES[template].format(name=project_name))
+    project_name = name or directory.name
+    f = project_files.init_project(directory, TEMPLATES[template].format(name=project_name), wipe=True)
     typer.echo(f"created {f}")
-    typer.echo("Edit the goal and agents, then: hadley validate && hadley run")
+    typer.echo("Next: write your task under `goal:`, then run `hadley validate` and `hadley run`.")
+    typer.echo(f"Tip: add `{HADLEY_DIR}/` to your project's .gitignore to keep Hadley private,")
+    typer.echo("     or commit it to share the team and the plan.")
 
 
 @app.command()
-def validate(path: Path | None = typer.Argument(None, help="Project file or folder.")):
-    """Check a project file and show its agent tree."""
+def validate(path: Path | None = typer.Argument(None, help="Project folder (default: this folder or a parent).")):
+    """Check the project file and show its agent tree."""
     try:
         lp = load_project(path)
     except Exception as e:
         _err(str(e))
     p = lp.project
     typer.secho(f"✓ {lp.path} is valid", fg=typer.colors.GREEN)
-    typer.echo(f"project: {p.name}    workdir: {lp.workdir}\n")
+    typer.echo(f"project: {p.name}    folder: {lp.project_dir}    workdir: {lp.workdir}")
+    if p.plan_approval:
+        typer.echo("plan approval: on (the run pauses after Mother writes her plan)")
+    typer.echo()
     for line in p.tree_lines():
         typer.echo("  " + line)
     for w in p.warnings():
@@ -221,9 +246,10 @@ def validate(path: Path | None = typer.Argument(None, help="Project file or fold
 
 @app.command()
 def run(
-    path: Path | None = typer.Argument(None, help="Project file or folder (default: ./hadley.yaml)."),
-    goal: str | None = typer.Option(None, "--goal", "-g", help="Main prompt; overrides `goal:` in the file."),
+    path: Path | None = typer.Argument(None, help="Project folder (default: this folder or a parent)."),
+    goal: str | None = typer.Option(None, "--goal", "-g", help="The task; overrides `goal:` in the file."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Queue the run for the background service."),
+    from_plan: bool = typer.Option(False, "--from-plan", help="Continue from the plan in .hadley/plan.md."),
 ):
     """Start a run: hand the task to Mother."""
     try:
@@ -246,6 +272,14 @@ def run(
             f"run {b.id} ({b.status}) is still active in {lp.workdir}. Two runs in one workdir would "
             f"overwrite each other's files. Wait for it, or stop it with `hadley cancel {b.id}`."
         )
+    plan_file = project_files.plan_path(lp.hadley_dir)
+    if from_plan and not plan_file.is_file():
+        _err(f"no plan to continue from ({plan_file} does not exist)")
+    if not from_plan and plan_file.is_file():
+        # the previous run's plan is archived in .hadley/runs/; keep one loose copy just in case
+        plan_file.replace(plan_file.with_name("plan.previous.md"))
+        typer.echo("starting with a fresh plan (the previous one is in .hadley/plan.previous.md;")
+        typer.echo("use --from-plan to continue from a plan instead)")
     lp.workdir.mkdir(parents=True, exist_ok=True)
     r, _ = store.create_run(
         name=p.name,
@@ -254,6 +288,7 @@ def run(
         goal=text,
         workdir=str(lp.workdir),
         root_agent=p.root,
+        root_task=prompts.from_plan(text) if from_plan else None,
     )
     # claim the run at once, so a running service does not pick it up first
     lock = None if detach else try_lock(paths.run_lock_path(r.id))
@@ -327,6 +362,23 @@ def job_tree_lines(jobs: list[Job], label=lambda name: name) -> list[str]:
 
 
 @app.command()
+def plan(run_id: int | None = typer.Argument(None, help="Run id (default: latest run of this project).")):
+    """Show Mother's plan."""
+    store = _store()
+    r = _resolve_run(store, run_id)
+    text = project_files.plan_for_run(r)
+    state = {"pending": "  (waiting for your approval: `hadley resume` approves)"}.get(r.plan_state or "", "")
+    typer.secho(f"plan of run {r.id} · {r.name} · {r.status}{state}\n", bold=True)
+    if not text:
+        typer.echo("(Mother has not written a plan yet)")
+        return
+    typer.echo(text.rstrip())
+    if r.plan_state == "pending":
+        typer.echo(f"\nEdit it in {project_files.plan_path(project_files.hadley_dir_of(r))} if you like,")
+        typer.echo(f"then approve with: hadley resume {r.id}")
+
+
+@app.command()
 def logs(
     run_id: int | None = typer.Argument(None, help="Run id (default: latest)."),
     follow: bool = typer.Option(False, "--follow", "-f", help="Keep printing new events."),
@@ -354,7 +406,7 @@ def resume(
     run_id: int | None = typer.Argument(None, help="Run id (default: latest)."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Leave it to the background service."),
 ):
-    """Resume a paused or interrupted run."""
+    """Resume a paused or interrupted run (this also approves a plan waiting for approval)."""
     store = _store()
     r = _resolve_run(store, run_id)
     if r.status in ("done", "failed", "cancelled"):
@@ -362,6 +414,10 @@ def resume(
             _retry_failed(store, r)
         else:
             _err(f"run {r.id} is {r.status}")
+    if r.plan_state == "pending":
+        store.update_run(r.id, plan_state="approved")
+        store.add_event(r.id, None, "info", "plan approved by user")
+        typer.secho("plan approved", fg=typer.colors.GREEN)
     store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
     store.add_event(r.id, None, "info", "resumed by user")
     if detach or daemon_running() or run_claimed(r.id):
@@ -397,6 +453,8 @@ def cancel(run_id: int = typer.Argument(..., help="Run id.")):
         if j.status not in JOB_FINAL:
             store.update_job(j.id, status="cancelled", finished_at=time.time())
     store.add_event(r.id, None, "info", "cancelled by user")
+    with contextlib.suppress(OSError):
+        project_files.archive_run(store.get_run(r.id))
     typer.echo(f"run {r.id} cancelled")
 
 

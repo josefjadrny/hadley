@@ -5,7 +5,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from hadley.cli import app
 from hadley.config import parse_project
 from hadley.engine import Engine
 from hadley.providers.claude_code import ClaudeCodeProvider
@@ -44,7 +46,8 @@ def env(tmp_path, monkeypatch):
 
 def make_run(tmp_path, goal, **over):
     store = Store()
-    pf = tmp_path / "hadley.yaml"
+    (tmp_path / ".hadley").mkdir(exist_ok=True)
+    pf = tmp_path / ".hadley" / "hadley.yaml"
     pf.write_text("placeholder")
     p = parse_project(project_dict(**over))
     run, _root = store.create_run(
@@ -117,7 +120,9 @@ def test_command_line_building():
         agent=p.agents["mother"],
         system_prompt="S",
         workdir=Path("."),
-        delegate_mcp={"command": "x", "args": []},
+        mcp_server={"command": "x", "args": []},
+        mcp_tools=["mcp__hadley__delegate"],
+        protected_dirs=[Path("/proj/.hadley")],
     )
     cmd = ClaudeCodeProvider("claude").build_command(spec, session_id="abc", resume=False)
     assert cmd[:2] == ["claude", "-p"]
@@ -132,6 +137,8 @@ def test_command_line_building():
         assert cmd[i + 1] == pair[1]
     assert "mcp__hadley__delegate" in cmd[cmd.index("--allowedTools") + 1]
     assert "Bash" in cmd[cmd.index("--allowedTools") + 1]
+    denied = cmd[cmd.index("--disallowedTools") + 1 :]
+    assert "Read(//proj/.hadley/**)" in denied and "Edit(//proj/.hadley/**)" in denied
     resume = ClaudeCodeProvider("claude").build_command(spec, session_id="abc", resume=True)
     assert resume[resume.index("--resume") + 1] == "abc"
 
@@ -339,10 +346,6 @@ async def test_engine_skips_run_claimed_by_another_process(env):
 
 
 def _cli(args, cwd, monkeypatch):
-    from typer.testing import CliRunner
-
-    from hadley.cli import app
-
     monkeypatch.chdir(cwd)
     return CliRunner().invoke(app, args)
 
@@ -351,16 +354,17 @@ def test_run_refuses_busy_workdir_and_status_is_scoped_to_folder(env, monkeypatc
     a, b = env / "proj-a", env / "proj-b"
     for d in (a, b):
         assert _cli(["init", str(d)], env, monkeypatch).exit_code == 0
-        (d / "hadley.yaml").write_text((d / "hadley.yaml").read_text().replace("Describe what you want done.", "x"))
+        f = d / ".hadley" / "hadley.yaml"
+        f.write_text(f.read_text().replace("Describe what you want done.", "x"))
     store = Store()
     for d in (a, b):
-        p = parse_project(__import__("yaml").safe_load((d / "hadley.yaml").read_text()))
+        p = parse_project(__import__("yaml").safe_load((d / ".hadley" / "hadley.yaml").read_text()))
         store.create_run(
             name=d.name,
-            project_path=str((d / "hadley.yaml").resolve()),
+            project_path=str((d / ".hadley" / "hadley.yaml").resolve()),
             config=p.model_dump(mode="json"),
             goal="x",
-            workdir=str((d / "workspace").resolve()),
+            workdir=str(d.resolve()),
             root_agent="mother",
         )
     res = _cli(["run", "-d"], a, monkeypatch)
@@ -370,3 +374,113 @@ def test_run_refuses_busy_workdir_and_status_is_scoped_to_folder(env, monkeypatc
     assert "proj-a" in res.output and "proj-b" not in res.output
     res = _cli(["status", "--all"], a, monkeypatch)
     assert "proj-a" in res.output and "proj-b" in res.output
+    # commands work from a subfolder too (the project is found like git finds a repo)
+    (a / "src" / "deep").mkdir(parents=True)
+    res = _cli(["status"], a / "src" / "deep", monkeypatch)
+    assert "proj-a" in res.output and "proj-b" not in res.output
+
+
+# ---- the .hadley/ folder --------------------------------------------------------
+
+
+def test_init_creates_hadley_folder_and_asks_before_dropping(env, monkeypatch):
+    proj = env / "repo"
+    res = _cli(["init", str(proj)], env, monkeypatch)
+    assert res.exit_code == 0
+    hd = proj / ".hadley"
+    assert (hd / "hadley.yaml").is_file() and "runs/" in (hd / ".gitignore").read_text()
+    (hd / "plan.md").write_text("old plan")
+
+    res = CliRunner().invoke(app, ["init", str(proj)], input="n\n")
+    assert res.exit_code == 0 and "Nothing changed" in res.output and "plan.md" in res.output
+    assert (hd / "plan.md").exists()
+
+    res = CliRunner().invoke(app, ["init", str(proj), "-t", "coding"], input="y\n")
+    assert res.exit_code == 0
+    assert not (hd / "plan.md").exists()
+    assert "coder:" in (hd / "hadley.yaml").read_text()
+
+    res = CliRunner().invoke(app, ["init", str(proj), "--force"])
+    assert res.exit_code == 0 and "coder:" not in (hd / "hadley.yaml").read_text()
+
+
+def test_find_project_walks_up(env, monkeypatch):
+    from hadley.config import find_project_file
+
+    (env / "p" / ".hadley").mkdir(parents=True)
+    (env / "p" / ".hadley" / "hadley.yaml").write_text("x")
+    (env / "p" / "a" / "b").mkdir(parents=True)
+    monkeypatch.chdir(env / "p" / "a" / "b")
+    assert find_project_file(None) == (env / "p" / ".hadley" / "hadley.yaml").resolve()
+    assert find_project_file(env / "p") == (env / "p" / ".hadley" / "hadley.yaml").resolve()
+    with pytest.raises(FileNotFoundError):
+        find_project_file(env / "p" / "a")
+
+
+# ---- the plan ---------------------------------------------------------------------
+
+
+async def test_mother_writes_plan_and_run_is_archived(env):
+    store, run = make_run(env, "PLAN - [ ] step one|- [ ] step two\nDELEGATE coder go")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    hd = env / ".hadley"
+    assert "step one" in (hd / "plan.md").read_text()
+    archived = hd / "runs" / str(run.id)
+    assert "step two" in (archived / "plan.md").read_text()
+    assert "mother done" in (archived / "report.md").read_text()
+    assert any(e.kind == "plan" and "2 steps" in e.text for e in store.events(run.id))
+
+
+async def test_only_mother_gets_plan_tools(env):
+    from hadley.mcp_server import plan_write_impl, tools_for
+
+    assert "mcp__hadley__plan_write" in tools_for(True, [])
+    assert "mcp__hadley__plan_write" not in tools_for(False, ["x"])
+    # a child that somehow calls the tool is refused
+    store, run = make_run(env, "DELEGATE coder PLAN sneaky")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert "no plan tool" in store.jobs_for_run(run.id)[1].result
+    root, child = store.jobs_for_run(run.id)
+    assert "only Mother" in plan_write_impl(store, child.id, "x")
+    assert not (env / ".hadley" / "plan.md").exists()
+
+
+async def test_plan_approval_pauses_until_approved(env):
+    store, run = make_run(env, "PLAN - [ ] build it\nDELEGATE coder build it", plan_approval=True)
+    await drive(store, run.id)  # stops: waiting for approval
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.plan_state == "pending"
+    assert [j.agent for j in store.jobs_for_run(run.id)] == ["mother"]  # nothing delegated yet
+
+    # the user edits the plan and approves it (what `hadley resume` does)
+    (env / ".hadley" / "plan.md").write_text("- [ ] build it, but smaller")
+    store.update_run(run.id, plan_state="approved", status="running", pause_reason=None)
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done" and r.plan_state == "active"
+    last = [c for c in calls(env) if c["agent"] == "mother"][-1]
+    assert last["resumed"] and "approved your plan" in last["prompt"]
+
+
+async def test_delegate_refused_before_plan_approval(env):
+    from hadley.mcp_server import delegate_impl
+
+    store, run = make_run(env, "x", plan_approval=True)
+    root = store.jobs_for_run(run.id)[0]
+    msg = await delegate_impl(store, root.id, "coder", "do it")
+    assert "approve the plan" in msg
+
+
+def test_from_plan_prompt_and_resume_notes():
+    from hadley import prompts
+
+    assert "plan_read" in prompts.from_plan("goal")
+    assert "plan_read" in prompts.resume_after_interrupt(True)
+    assert "plan_read" not in prompts.resume_after_interrupt(False)
+    p = parse_project(project_dict())
+    assert "plan_write" in prompts.system_prompt(p, "mother")
+    child = prompts.system_prompt(p, "coder")
+    assert "plan_write" not in child and ".hadley/" in child

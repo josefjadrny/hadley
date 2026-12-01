@@ -1,6 +1,6 @@
 # Example: a small CRM built by a team of agents.
-#   hadley validate examples/crm
-#   hadley run examples/crm
+#   cp -r examples/crm ~/crm && cd ~/crm
+#   hadley validate && hadley run
 version: 1
 name: crm
 description: A small self-hosted CRM for a freelancer.
@@ -14,8 +14,9 @@ goal: |
   - a dashboard with deal value per pipeline stage
   Include tests, a README with run instructions, and seed data.
 
-workdir: ./workspace
+workdir: .             # agents work in the project folder (the one holding .hadley/)
 root: mother
+plan_approval: true    # review Mother's plan before the team starts
 
 defaults:
   provider: claude-code
@@ -35,7 +36,7 @@ agents:
     instructions: |
       Start by asking the architect for a short design. Then implement it feature by
       feature: coder builds, tester verifies, reviewer approves. Do not write
-      application code yourself. Keep a running PLAN.md in the workdir.
+      application code yourself.
     model: opus
     effort: high
     can_call: [architect, coder, tester, reviewer]

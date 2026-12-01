@@ -26,7 +26,9 @@ class AgentSpec:
     workdir: Path
     skill_dirs: list[Path] = field(default_factory=list)
     plugin_dir: Path | None = None  # generated folder that exposes skill_dirs to the agent
-    delegate_mcp: dict | None = None  # MCP server config for the delegate tool, when allowed
+    mcp_server: dict | None = None  # Hadley's MCP server (delegate / plan tools), when the agent has any
+    mcp_tools: list[str] = field(default_factory=list)  # names of the Hadley tools the agent may use
+    protected_dirs: list[Path] = field(default_factory=list)  # file tools are denied here (.hadley/)
     env: dict[str, str] = field(default_factory=dict)
 
 

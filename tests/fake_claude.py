@@ -5,6 +5,7 @@ It speaks the same stream-json output and really calls the Hadley delegate
 tool over MCP. Behaviour is driven by the task text:
 
   DELEGATE <agent> <task...>   call delegate (one line per call)
+  PLAN <text>                  call plan_write with <text> (`|` becomes a newline)
   LIMIT_ONCE ...               (task prefix) first attempt hits a usage limit
   FAIL_ONCE ...                (task prefix) first attempt fails with an error
 """
@@ -29,7 +30,7 @@ def arg(name):
     return a[a.index(name) + 1] if name in a else None
 
 
-async def call_delegate(mcp_config: dict, agent: str, task: str) -> str:
+async def call_tool(mcp_config: dict, tool: str, args: dict) -> str:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -37,7 +38,7 @@ async def call_delegate(mcp_config: dict, agent: str, task: str) -> str:
     params = StdioServerParameters(command=srv["command"], args=srv["args"], env={**os.environ, **srv.get("env", {})})
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
-        res = await s.call_tool("delegate", {"agent": agent, "task": task})
+        res = await s.call_tool(tool, args)
         return "".join(getattr(c, "text", "") for c in res.content)
 
 
@@ -99,7 +100,17 @@ def main():
 
     reports = []
     mcp_cfg = arg("--mcp-config")
+    allowed = arg("--allowedTools") or ""
     for line in [] if resumed else task.splitlines():  # a resumed agent does not redo its calls
+        if line.startswith("PLAN "):
+            if "mcp__hadley__plan_write" not in allowed:
+                reports.append("no plan tool")
+                continue
+            reports.append(
+                asyncio.run(call_tool(json.loads(mcp_cfg), "plan_write", {"plan": line[5:].replace("|", "\n")}))
+            )
+            if "pauses the run" in reports[-1]:
+                break  # like Mother: end the turn and wait for approval
         if line.startswith("DELEGATE "):
             _, callee, sub = line.split(" ", 2)
             out(
@@ -116,10 +127,10 @@ def main():
                     },
                 }
             )
-            if not mcp_cfg:
+            if "mcp__hadley__delegate" not in allowed:
                 reports.append("no delegate tool")
                 continue
-            reports.append(asyncio.run(call_delegate(json.loads(mcp_cfg), callee, sub)))
+            reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "delegate", {"agent": callee, "task": sub})))
 
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": f"{agent} working"}]}})
     result = f"{agent} done: {task.splitlines()[0][:40]}"

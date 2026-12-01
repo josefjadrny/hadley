@@ -68,16 +68,30 @@ class ClaudeCodeProvider:
         if spec.system_prompt:
             cmd += ["--append-system-prompt", spec.system_prompt]
         allowed = list(a.allowed_tools)
-        if spec.delegate_mcp:
-            cmd += ["--mcp-config", json.dumps({"mcpServers": {"hadley": spec.delegate_mcp}})]
-            allowed.append("mcp__hadley__delegate")
+        if spec.mcp_server:
+            cmd += ["--mcp-config", json.dumps({"mcpServers": {"hadley": spec.mcp_server}})]
+            allowed += spec.mcp_tools
         if allowed:
             cmd += ["--allowedTools", ",".join(allowed)]
-        if a.disallowed_tools:
-            cmd += ["--disallowedTools", ",".join(a.disallowed_tools)]
+        denied = list(a.disallowed_tools) + self.protect_rules(spec.protected_dirs)
+        if denied:
+            cmd += ["--disallowedTools", *denied]
         if spec.plugin_dir:
             cmd += ["--plugin-dir", str(spec.plugin_dir)]
         return cmd
+
+    @staticmethod
+    def protect_rules(dirs) -> list[str]:
+        """Claude Code permission rules that keep the file tools out of `dirs`.
+
+        A `//` prefix makes the path absolute. This stops accidental reads and edits; it is
+        not a sandbox, since a shell command could still reach the folder.
+        """
+        rules = []
+        for d in dirs:
+            pattern = "/" + str(d).rstrip("/") + "/**"
+            rules += [f"Read({pattern})", f"Edit({pattern})", f"Write({pattern})"]
+        return rules
 
     async def run(
         self, spec: AgentSpec, prompt: str, *, session_id: str | None, resume: bool, emit: EventSink

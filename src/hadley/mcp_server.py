@@ -1,10 +1,10 @@
-"""The `delegate` tool, served over MCP to every agent that may call other agents.
+"""Hadley's tools for agents, served over MCP (`hadley mcp-serve --job N`).
 
-Claude Code starts one of these per delegating agent (`hadley mcp-serve --job N`).
-It does not run agents itself: it records a child job in the database, waits
-for the engine to finish it, and returns the child's report as the tool result.
-The allowed callees come from the run's snapshot of the project file, so an
-agent can only reach the agents listed in its `can_call`.
+- `delegate(agent, task)`: for agents with a `can_call` list. It does not run
+  agents itself: it records a child job, waits for the engine to finish it and
+  returns the child's report. Only agents listed in `can_call` are reachable.
+- `plan_read()` / `plan_write(plan)`: for Mother (the root agent) only. The plan
+  lives in .hadley/plan.md; other agents get no tool for it.
 """
 
 from __future__ import annotations
@@ -13,10 +13,13 @@ import asyncio
 
 from mcp.server.mcpserver import MCPServer
 
+from . import project_files
 from .config import parse_project
-from .store import JOB_FINAL, Store
+from .store import JOB_FINAL, Job, Run, Store
 
 POLL_SECONDS = 2.0
+
+APPROVAL_REASON = "waiting for plan approval: review with `hadley plan`, approve with `hadley resume`"
 
 
 def finish_wait(store: Store, parent_id: int) -> None:
@@ -27,11 +30,18 @@ def finish_wait(store: Store, parent_id: int) -> None:
         store.update_job(parent_id, status="running")
 
 
+def _caller(store: Store, job_id: int) -> tuple[Job, Run] | None:
+    job = store.get_job(job_id)
+    if job is None:
+        return None
+    return job, store.get_run(job.run_id)
+
+
 async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str) -> str:
-    caller = store.get_job(caller_job_id)
-    if caller is None:
+    found = _caller(store, caller_job_id)
+    if found is None:
         return "ERROR: Hadley could not find the calling job."
-    run = store.get_run(caller.run_id)
+    caller, run = found
     project = parse_project(run.config)
     me = project.agents[caller.agent]
     target = project.resolve(agent)
@@ -39,6 +49,11 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
         allowed = ", ".join(project.label(n) for n in me.can_call) or "none"
         return f"ERROR: {project.label(caller.agent)} may not delegate to '{agent}'. Allowed: {allowed}."
     agent = target
+    if project.plan_approval and run.plan_state not in ("approved", "active"):
+        return (
+            "ERROR: this project needs the user to approve the plan before work is delegated. "
+            "Write your plan with plan_write first."
+        )
     if caller.depth + 1 > project.limits.max_depth:
         return f"ERROR: max delegation depth ({project.limits.max_depth}) reached. Do this work yourself."
     if store.count_jobs(run.id) >= project.limits.max_jobs:
@@ -64,26 +79,95 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
     return f"ERROR: {project.label(agent)} {child.status}: {child.error or 'no details'}"
 
 
+def _root_only(store: Store, job_id: int) -> tuple[Job, Run] | str:
+    found = _caller(store, job_id)
+    if found is None:
+        return "ERROR: Hadley could not find the calling job."
+    job, run = found
+    if job.parent_id is not None:
+        return "ERROR: only Mother (the root agent) keeps the plan."
+    return job, run
+
+
+def plan_read_impl(store: Store, job_id: int) -> str:
+    found = _root_only(store, job_id)
+    if isinstance(found, str):
+        return found
+    _, run = found
+    plan = project_files.read_plan(project_files.hadley_dir_of(run))
+    return plan or "(no plan yet: write one with plan_write)"
+
+
+def plan_write_impl(store: Store, job_id: int, plan: str) -> str:
+    found = _root_only(store, job_id)
+    if isinstance(found, str):
+        return found
+    job, run = found
+    if not plan.strip():
+        return "ERROR: the plan is empty."
+    project_files.write_plan(project_files.hadley_dir_of(run), plan)
+    steps = sum(1 for line in plan.splitlines() if line.lstrip().startswith(("- [", "* [")))
+    store.add_event(run.id, job.id, "plan", f"plan updated ({steps} steps)" if steps else "plan updated")
+
+    project = parse_project(run.config)
+    if project.plan_approval and run.plan_state not in ("approved", "active"):
+        store.update_run(run.id, plan_state="pending", status="paused", paused_until=None, pause_reason=APPROVAL_REASON)
+        store.add_event(run.id, None, "info", APPROVAL_REASON)
+        return (
+            "Plan saved. The user must approve it before work continues, so Hadley pauses the run "
+            "now. End your turn with a one-line summary; you will be resumed after approval."
+        )
+    return "Plan saved."
+
+
+def tools_for(is_root: bool, can_call: list[str]) -> list[str]:
+    """Names of the Hadley MCP tools an agent gets (for --allowedTools)."""
+    tools = []
+    if can_call:
+        tools.append("mcp__hadley__delegate")
+    if is_root:
+        tools += ["mcp__hadley__plan_read", "mcp__hadley__plan_write"]
+    return tools
+
+
 def serve(job_id: int) -> None:
     store = Store()
-    job = store.get_job(job_id)
-    callees = []
-    if job:
-        project = parse_project(store.get_run(job.run_id).config)
-        callees = [
-            f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in project.agents[job.agent].can_call
-        ]
-
     mcp = MCPServer("hadley")
+    job = store.get_job(job_id)
+    if job is None:
+        mcp.run("stdio")
+        return
+    project = parse_project(store.get_run(job.run_id).config)
+    me = project.agents[job.agent]
 
-    @mcp.tool(
-        description=(
-            "Hand a self-contained task to another Hadley agent and wait for its report. "
-            "`agent` is the agent's id or name. "
-            "The agent sees only `task`, so include all context it needs. Agents you can call:\n" + "\n".join(callees)
+    if me.can_call:
+        callees = [f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in me.can_call]
+
+        @mcp.tool(
+            description=(
+                "Hand a self-contained task to another Hadley agent and wait for its report. "
+                "`agent` is the agent's id or name. "
+                "The agent sees only `task`, so include all context it needs. Agents you can call:\n"
+                + "\n".join(callees)
+            )
         )
-    )
-    async def delegate(agent: str, task: str) -> str:
-        return await delegate_impl(store, job_id, agent, task)
+        async def delegate(agent: str, task: str) -> str:
+            return await delegate_impl(store, job_id, agent, task)
+
+    if job.parent_id is None:
+
+        @mcp.tool(description="Read your current plan (Markdown).")
+        async def plan_read() -> str:
+            return plan_read_impl(store, job_id)
+
+        @mcp.tool(
+            description=(
+                "Replace your plan with `plan` (Markdown). Keep it short: the approach, then a "
+                "checklist with one line per step, e.g. '- [ ] Design the data model (Ash)'. "
+                "Tick steps off as they are done. The user reads this plan."
+            )
+        )
+        async def plan_write(plan: str) -> str:
+            return plan_write_impl(store, job_id, plan)
 
     mcp.run("stdio")

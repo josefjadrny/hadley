@@ -20,8 +20,9 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import paths, prompts
+from . import paths, project_files, prompts
 from .config import Project, Skill, parse_project
+from .mcp_server import tools_for
 from .providers import AgentSpec, Outcome, get_provider
 from .store import JOB_FINAL, Job, Run, Store
 
@@ -247,7 +248,7 @@ class Engine:
             for k in undelivered:
                 self.store.update_job(k.id, delivered=1)
         else:
-            note = prompts.RESUME_AFTER_INTERRUPT
+            note = prompts.resume_after_interrupt(job.parent_id is None)
         if job.session_id:
             self.store.update_job(job.id, status="queued", resume_note=note)
         else:
@@ -256,6 +257,10 @@ class Engine:
     def _finish_run(self, run: Run, root: Job) -> None:
         status = "done" if root.status == "done" else "failed"
         self.store.update_run(run.id, status=status, result=root.result, error=root.error)
+        try:
+            project_files.archive_run(self.store.get_run(run.id))
+        except OSError as e:
+            self._log(run, None, "error", f"could not archive the run in .hadley/runs: {e}")
         self._log(run, None, "info", f"run {status}")
 
     @staticmethod
@@ -263,6 +268,8 @@ class Engine:
         if run.paused_until:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(run.paused_until))
             return f"paused ({run.pause_reason or 'paused'}) until {when}"
+        if run.pause_reason and run.pause_reason != "paused by user":
+            return f"paused: {run.pause_reason}"
         return "paused (resume with `hadley resume`)"
 
     # ---- running one job -------------------------------------------------
@@ -280,11 +287,12 @@ class Engine:
 
     def _spec(self, run: Run, project: Project, job: Job) -> AgentSpec:
         agent = project.agents[job.agent]
-        base = Path(run.project_path).parent
-        skill_dirs = [(base / s.path).resolve() for s in agent.skills if isinstance(s, Skill)]
-        delegate = None
-        if agent.can_call:
-            delegate = {
+        hadley_dir = project_files.hadley_dir_of(run)
+        skill_dirs = [(hadley_dir / s.path).resolve() for s in agent.skills if isinstance(s, Skill)]
+        tools = tools_for(job.parent_id is None, agent.can_call)
+        server = None
+        if tools:
+            server = {
                 "type": "stdio",
                 "command": sys.executable,
                 "args": ["-m", "hadley", "mcp-serve", "--job", str(job.id)],
@@ -297,7 +305,9 @@ class Engine:
             workdir=Path(run.workdir),
             skill_dirs=skill_dirs,
             plugin_dir=build_plugin_dir(run.id, job.agent, skill_dirs),
-            delegate_mcp=delegate,
+            mcp_server=server,
+            mcp_tools=tools,
+            protected_dirs=[hadley_dir],
             env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)},
         )
 
@@ -313,9 +323,15 @@ class Engine:
 
         if job.session_id:
             resume, session_id = True, job.session_id
-            prompt = job.resume_note or prompts.RESUME_AFTER_INTERRUPT
+            prompt = job.resume_note or prompts.resume_after_interrupt(job.parent_id is None)
         else:
             resume, session_id, prompt = False, str(uuid.uuid4()), job.task
+
+        fresh = self.store.get_run(run.id)
+        if job.parent_id is None and fresh.plan_state == "approved":
+            # the user approved Mother's plan (maybe after editing it): tell her first
+            prompt = prompts.PLAN_APPROVED + "\n\n" + prompt
+            self.store.update_run(run.id, plan_state="active")
 
         self.store.update_job(
             job.id,
@@ -352,6 +368,12 @@ class Engine:
         sid = out.session_id if seen_session else None
         now = time.time()
 
+        run_now = self.store.get_run(run.id)
+        if out.kind == "done" and job.parent_id is None and run_now.plan_state == "pending":
+            # Mother ended her turn after writing the plan: wait for approval, then resume her
+            self.store.update_job(job.id, status="queued", cost_usd=cost, session_id=sid or job.session_id)
+            return
+
         if out.kind == "done":
             self.store.update_job(
                 job.id,
@@ -371,7 +393,7 @@ class Engine:
                 job.id,
                 status="queued",
                 cost_usd=cost,
-                resume_note=prompts.RESUME_AFTER_INTERRUPT if sid else None,
+                resume_note=prompts.resume_after_interrupt(job.parent_id is None) if sid else None,
                 session_id=sid,
                 attempts=max(0, job.attempts - 1),
             )

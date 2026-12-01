@@ -12,7 +12,8 @@ that you can share.
 
 ```text
 $ hadley run                                   # (output trimmed)
-run 3 created for project 'crm' (workdir ~/crm/workspace)
+run 3 created for project 'crm' (workdir ~/crm)
+    Mother plan     plan updated (6 steps)
     Mother delegate → Ash (architect) #2: Write DESIGN.md for a FastAPI + SQLite CRM…
        Ash done     Ash finished
     Mother delegate → Bishop (coder) #3: Implement contacts with search, following DESIGN.md…
@@ -38,7 +39,8 @@ run 3 (crm): done
 | One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
-| Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team is one `hadley.yaml`. Commit it, share it, and others get the same setup. |
+| You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time, and approve before work starts if you like. |
+| Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
 
 ## Who is it for?
 
@@ -84,16 +86,20 @@ uv tool install --editable .      # follows the checkout: `git pull` is all you 
 
 ## Quick start
 
+Run Hadley inside the folder you want the agents to work on: an existing repo or a new folder.
+
 ```bash
-hadley init my-project        # creates my-project/hadley.yaml with just Mother
 cd my-project
-$EDITOR hadley.yaml           # write your task under `goal:`
+hadley init                   # creates .hadley/hadley.yaml with just Mother
+$EDITOR .hadley/hadley.yaml   # write your task under `goal:`
 hadley validate               # checks the file and prints the agent tree
 hadley run                    # starts working and streams what the agents do
 ```
 
-- **Want a ready-made software team** (Mother + coder, reviewer, tester)? Use
-  `hadley init my-project -t coding`.
+- **Want a ready-made software team** (Mother + coder, reviewer, tester)? Use `hadley init -t coding`.
+- **Want to check the plan before work starts?** Set `plan_approval: true`. Mother writes her plan
+  and the run pauses. Read it with `hadley plan`, edit `.hadley/plan.md` if you like, and approve
+  with `hadley resume`.
 - **Want to stop?** Press **Ctrl-C** at any time. Everything is saved, and `hadley resume`
   continues where the agents stopped.
 - **Want it to run unattended**, in the background and after reboots? Install the service once,
@@ -102,11 +108,31 @@ hadley run                    # starts working and streams what the agents do
 ```bash
 hadley service install        # Linux: systemd user service · macOS: launchd agent
 hadley run -d                 # hand the run to the service and get your terminal back
-hadley tui                    # live dashboard: p = pause, r = resume, q = quit
+hadley tui                    # live dashboard: p = pause, r = resume, a = approve plan, q = quit
 ```
 
 > **Linux:** the user service starts when you log in. To start it at boot without logging in,
 > run `sudo loginctl enable-linger $USER` once.
+
+### Everything lives in `.hadley/`
+
+```text
+my-project/                 ← your project; the agents work here
+├── .hadley/                ← everything Hadley keeps in your project
+│   ├── hadley.yaml         ← the team and the task
+│   ├── skills/             ← skills for your agents (optional)
+│   ├── plan.md             ← Mother's plan for the current run
+│   ├── runs/<id>/          ← archive: plan.md and report.md of each finished run
+│   └── .gitignore          ← ignores runs/
+├── src/ ...
+```
+
+- **Keep Hadley private:** add `.hadley/` to your project's `.gitignore`.
+- **Share the team and the plan:** commit `.hadley/`. The run archive stays ignored.
+- Commands find the project the way git does, from the project folder or any subfolder.
+- Running `hadley init` again lists what's in `.hadley/` and asks before replacing it.
+- Run state (runs, logs, the service's work queue) is kept outside your project, in Hadley's
+  state folder (see [Configuration](#configuration)).
 
 ---
 
@@ -114,9 +140,10 @@ hadley tui                    # live dashboard: p = pause, r = resume, q = quit
 
 | Concept | Meaning |
 |---|---|
-| **Project** | A folder with a `hadley.yaml`. You can have as many as you like, and different projects can run at the same time. |
+| **Project** | A folder with a `.hadley/` inside. You can have as many as you like, and different projects can run at the same time. |
 | **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, and writes the final report. |
 | **Team** | The other agents, each with a purpose, model, effort, skills and permissions. |
+| **Plan** | Mother's checklist of steps and who does them, kept in `.hadley/plan.md`. Only Mother can change it (other agents get no plan tools), and you can read or edit it. |
 | **`can_call`** | Who may delegate to whom. Hadley enforces it: an agent cannot reach anyone outside its list. |
 | **Run** | One execution of a project's task. It can be paused, resumed, retried or cancelled. One project runs one task at a time, because runs share the project's `workdir`. |
 | **Job** | One agent working on one task inside a run. Delegation creates child jobs, so a run is a tree of jobs. |
@@ -136,13 +163,14 @@ can always pass a run number explicitly.
 
 | Command | What it does |
 |---|---|
-| `hadley init [dir] [-t minimal\|coding] [--name N] [--force]` | Create a starter `hadley.yaml` (Mother only by default) |
+| `hadley init [dir] [-t minimal\|coding] [--name N] [--force]` | Create `.hadley/hadley.yaml` (Mother only by default); asks before replacing an existing one |
 | `hadley validate [path]` | Check a project file, show its agent tree and check the provider |
-| `hadley run [path] [-g TASK] [-d]` | Start a run. `-g` overrides `goal:`; `-d` hands it to the service |
+| `hadley run [dir] [-g TASK] [-d] [--from-plan]` | Start a run. `-g` overrides `goal:`, `-d` hands it to the service, `--from-plan` continues from the existing plan |
 | `hadley status [run] [-a]` | List runs (`-a`: all projects), or show one run's job tree and cost |
 | `hadley logs [run] [-f] [-n N]` | Show the last N events; `-f` keeps following |
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
-| `hadley resume [run] [-d]` | Resume a paused or interrupted run; also retries a failed one |
+| `hadley plan [run]` | Show Mother's plan |
+| `hadley resume [run] [-d]` | Resume a paused or interrupted run; approves a plan that's waiting; retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
 | `hadley tui [run]` | Live terminal dashboard |
 | `hadley service install\|uninstall\|status` | Manage the background service |
@@ -154,7 +182,7 @@ can always pass a run number explicitly.
 
 ## The project file
 
-A complete example with every option. Only `name`, `agents` and each agent's `purpose` are
+`.hadley/hadley.yaml`. A complete example with every option. Only `name`, `agents` and each agent's `purpose` are
 required; the rest have sensible defaults.
 
 ```yaml
@@ -163,8 +191,9 @@ name: crm
 description: A small self-hosted CRM.
 goal: |                        # the task you hand to Mother
   Build a CRM web app with contacts, a deals pipeline and a dashboard.
-workdir: ./workspace           # where agents work, relative to this file
+workdir: .                     # where agents work, relative to the project folder
 root: mother                   # which agent is Mother
+plan_approval: false           # true: pause after Mother writes her plan until you approve
 
 defaults:                      # applied to every agent unless the agent overrides it
   provider: claude-code
@@ -202,7 +231,8 @@ agents:
     purpose: Run the tests and report failures.
 ```
 
-A full working example is in [`examples/crm`](examples/crm).
+A full working example is in [`examples/crm/.hadley`](examples/crm/.hadley). Try it with
+`cp -r examples/crm ~/crm && cd ~/crm && hadley run`.
 
 <details>
 <summary><b>Agent options reference</b></summary>
@@ -216,7 +246,7 @@ A full working example is in [`examples/crm`](examples/crm).
 | `model` | your Claude Code default | Alias (`opus`, `sonnet`, `haiku`, `fable`) or a full model id. |
 | `effort` | your Claude Code default | `low`, `medium`, `high`, `xhigh` or `max`. |
 | `context_window` | Claude Code default | `auto` or a token count of 100000 or more. Sets when the agent compacts (summarises) its context. |
-| `skills` | – | Skill folders (each with a `SKILL.md`), as a path or `{path, purpose}`. Paths are relative to the project file. |
+| `skills` | – | Skill folders (each with a `SKILL.md`), as a path or `{path, purpose}`. Paths are relative to `.hadley/`. |
 | `can_call` | – | Agents this one may delegate to. A shared callee is fine; cycles are allowed and are limited by `max_depth`. |
 | `permission_mode` | Claude Code default | `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`. |
 | `allowed_tools` / `disallowed_tools` | – | Tool rules passed to Claude Code, e.g. `"Bash(git *)"`. |
@@ -255,7 +285,9 @@ Notes:
    only the task text, so agents are told to write self-contained tasks.
 3. **Everything is saved.** Runs, jobs, session ids and a log of events live in a local SQLite
    database. Each agent's conversation is saved by Claude Code itself.
-4. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
+4. **Mother keeps the plan.** She gets two more tools, `plan_read` and `plan_write`, which store
+   the plan in `.hadley/plan.md`. No other agent gets them.
+5. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
    report.
 
 ### What happens when…
@@ -268,6 +300,8 @@ Notes:
 | **A restart hit while a parent waited on a child** | The child continues first. Then the parent is resumed and given the child's report, so the delegation is not repeated. |
 | **An agent fails** | It is retried (`limits.retries`) in the same session. After that the job fails, and the parent receives the error and decides what to do. |
 | **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
+| **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. `hadley resume` (or `a` in the TUI) approves, and Mother re-reads the plan, including your edits. |
+| **A run finishes or is cancelled** | Its plan and final report are copied to `.hadley/runs/<id>/`. The next run starts a fresh plan, unless you use `--from-plan`. |
 
 ---
 
@@ -285,6 +319,9 @@ Hadley is a local tool. You run it on your own machine, with your own account.
   other people on your subscription.
 - **It respects usage limits.** When a limit is hit, Hadley waits for the window to reopen. It
   never works around a limit.
+- **`.hadley/` is kept away from agents.** Agents are told not to touch it, and Claude Code
+  permission rules block the file tools (Read, Edit, Write) there. That prevents accidents, but a
+  shell command could still reach the folder. Only a sandbox gives hard isolation.
 - **⚠ Agents act as your user.** Unattended agents can't answer permission prompts, so the
   starter file uses `permission_mode: bypassPermissions`, which lets agents run any command your
   user can. Run Hadley in a VM, a container or a dedicated user account, or narrow it down with

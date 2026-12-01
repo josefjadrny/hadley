@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS runs (
     status        TEXT NOT NULL,
     paused_until  REAL,
     pause_reason  TEXT,
+    plan_state    TEXT,
     result        TEXT,
     error         TEXT,
     created_at    REAL NOT NULL,
@@ -83,6 +84,7 @@ class Run:
     status: str
     paused_until: float | None
     pause_reason: str | None
+    plan_state: str | None  # None, "pending" (waiting for approval), "approved", "active"
     result: str | None
     error: str | None
     created_at: float
@@ -132,6 +134,13 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was created."""
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)")}
+        if "plan_state" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN plan_state TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -149,7 +158,15 @@ class Store:
     # ---- runs ------------------------------------------------------------
 
     def create_run(
-        self, *, name: str, project_path: str, config: dict, goal: str, workdir: str, root_agent: str
+        self,
+        *,
+        name: str,
+        project_path: str,
+        config: dict,
+        goal: str,
+        workdir: str,
+        root_agent: str,
+        root_task: str | None = None,
     ) -> tuple[Run, Job]:
         now = time.time()
         with self.tx() as c:
@@ -161,7 +178,7 @@ class Store:
             run_id = cur.lastrowid
             cur = c.execute(
                 "INSERT INTO jobs(run_id, parent_id, agent, task, depth, status, created_at) VALUES (?,?,?,?,?,?,?)",
-                (run_id, None, root_agent, goal, 0, "queued", now),
+                (run_id, None, root_agent, root_task or goal, 0, "queued", now),
             )
             job_id = cur.lastrowid
         return self.get_run(run_id), self.get_job(job_id)

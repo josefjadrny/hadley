@@ -6,8 +6,6 @@ build/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
-# Hadley per-project state (runtime artifacts, generated plugin dirs)
-.hadley/
-workspace/
-# A project file created while trying Hadley inside its own repo
-/hadley.yaml
+# A Hadley project created while trying Hadley inside its own repo
+# (examples/*/.hadley/ stay tracked)
+/.hadley/

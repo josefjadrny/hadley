@@ -1,3 +1,3 @@
 """Hadley: run a tree of AI agents from one portable YAML file."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

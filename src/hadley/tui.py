@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import time
 
+from rich.console import Group
+from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, Tree
 
+from . import project_files
 from .cli import STATUS_ICONS, alias_of
 from .engine import daemon_running, run_claimed
 from .store import Job, Run, Store
@@ -31,6 +34,7 @@ KIND_STYLE = {
     "error": "red",
     "limit": "yellow",
     "info": "yellow",
+    "plan": "green",
 }
 
 
@@ -39,13 +43,16 @@ class HadleyApp(App):
     CSS = """
     #runs { width: 44; border: round $primary; }
     #right { border: round $primary; }
-    #tree { height: 40%; }
+    #middle { height: 45%; }
+    #tree { width: 1fr; }
+    #plan { width: 1fr; border-left: solid $primary; padding: 0 1; }
     #info { height: auto; padding: 0 1; }
     #log { border-top: solid $primary; }
     """
     BINDINGS = [
         ("p", "pause", "Pause"),
         ("r", "resume", "Resume"),
+        ("a", "approve", "Approve plan"),
         ("q", "quit", "Quit"),
     ]
 
@@ -56,6 +63,7 @@ class HadleyApp(App):
         self._last_event = 0
         self._tree_sig = None
         self._agents: dict[int, str] = {}
+        self._plan_sig = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -63,7 +71,10 @@ class HadleyApp(App):
             yield DataTable(id="runs", cursor_type="row")
             with Vertical(id="right"):
                 yield Static(id="info")
-                yield Tree("jobs", id="tree")
+                with Horizontal(id="middle"):
+                    yield Tree("jobs", id="tree")
+                    with VerticalScroll(id="plan"):
+                        yield Static(id="plan_text")
                 yield RichLog(id="log", wrap=True, markup=False)
         yield Footer()
 
@@ -129,6 +140,15 @@ class HadleyApp(App):
         if sig != self._tree_sig:
             self._tree_sig = sig
             self._render_tree(run, jobs)
+        plan = project_files.plan_for_run(run)
+        sig = (run.id, run.plan_state, plan)
+        if sig != self._plan_sig:
+            self._plan_sig = sig
+            title = Text("Plan", style="bold")
+            if run.plan_state == "pending":
+                title.append("  waiting for your approval: press a", style="bold yellow")
+            body = Markdown(plan) if plan else Text("Mother has not written a plan yet.", style="dim")
+            self.query_one("#plan_text", Static).update(Group(title, body))
         log = self.query_one("#log", RichLog)
         for e in self.store.events(run.id, after_id=self._last_event):
             who = self._agents.get(e.job_id, "")
@@ -166,6 +186,23 @@ class HadleyApp(App):
             self.store.update_run(run.id, status="paused", paused_until=None, pause_reason="paused by user")
             self.store.add_event(run.id, None, "info", "paused by user")
             self.notify(f"run {run.id} paused")
+
+    def action_approve(self) -> None:
+        if self.run_id is None:
+            return
+        run = self.store.get_run(self.run_id)
+        if not run or run.plan_state != "pending":
+            self.notify("no plan is waiting for approval")
+            return
+        self.store.update_run(run.id, plan_state="approved", status="running", paused_until=None, pause_reason=None)
+        self.store.add_event(run.id, None, "info", "plan approved by user")
+        if daemon_running() or run_claimed(run.id):
+            self.notify(f"plan of run {run.id} approved")
+        else:
+            self.notify(
+                f"plan approved, but nothing is working on run {run.id}: run `hadley resume {run.id}`",
+                severity="warning",
+            )
 
     def action_resume(self) -> None:
         if self.run_id is None:

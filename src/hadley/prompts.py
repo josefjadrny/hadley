@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .config import Project
+from .config import HADLEY_DIR, Project
 
 
 def system_prompt(project: Project, agent_name: str) -> str:
@@ -36,6 +36,21 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "visible to the next."
         )
     if is_root:
+        plan = (
+            "## Your plan\n"
+            "You own the plan. Keep it with the `plan_read` and `plan_write` tools: a few lines on the "
+            "approach, then a checklist with one line per step and who does it, e.g. "
+            "'- [ ] Design the data model (Ash)'. Write it before you start the work, tick steps off "
+            "and adjust it as reports come in. The user follows your progress through this plan. "
+            "Only you have these tools: give other agents the parts they need in their task text."
+        )
+        if project.plan_approval:
+            plan += (
+                "\n\nThis project requires the user's approval of the plan: write it with "
+                "`plan_write` before doing or delegating any work. Hadley then pauses the run until "
+                "the user approves, and the user may edit the plan."
+            )
+        parts.append(plan)
         parts.append(
             "You received the project goal from the user, who is not watching live. Work until the "
             "goal is met or you are blocked, then end with a concise final report: what was built, "
@@ -48,14 +63,36 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "checks you ran, and open problems. If the task is unclear or impossible, say so in the "
             "report rather than guessing."
         )
+    parts.append(
+        f"The `{HADLEY_DIR}/` folder belongs to Hadley (its configuration and the plan). Do not read, "
+        "change or delete anything in it."
+    )
     return "\n\n".join(parts)
 
 
-RESUME_AFTER_INTERRUPT = (
-    "[Hadley] Your session was interrupted (a pause, a restart or a usage-limit window) and has "
-    "now been resumed. Continue the task from where you stopped. If you were in the middle of a "
-    "step, check the working directory to see what was already done."
+def resume_after_interrupt(is_root: bool) -> str:
+    text = (
+        "[Hadley] Your session was interrupted (a pause, a restart or a usage-limit window) and has "
+        "now been resumed. Continue the task from where you stopped. If you were in the middle of a "
+        "step, check the working directory to see what was already done."
+    )
+    if is_root:
+        text += " Read your plan with `plan_read` first."
+    return text
+
+
+PLAN_APPROVED = (
+    "[Hadley] The user approved your plan. They may have edited it, so read it with `plan_read` "
+    "and follow that version. Go ahead with the work."
 )
+
+
+def from_plan(goal: str) -> str:
+    return (
+        f"{goal.rstrip()}\n\n"
+        "[Hadley] A plan from an earlier run of this project exists. Read it with `plan_read`, check "
+        "the working directory for what is already done, update the plan, and continue from there."
+    )
 
 
 def resume_after_child(agent: str, status: str, result: str | None, error: str | None) -> str:

@@ -13,7 +13,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SCHEMA_VERSION = 1
-DEFAULT_FILENAME = "hadley.yaml"
+HADLEY_DIR = ".hadley"  # everything Hadley keeps in a project lives in this folder
+DEFAULT_FILENAME = "hadley.yaml"  # inside HADLEY_DIR
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 PermissionMode = Literal["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
@@ -91,7 +92,12 @@ class Project(_Strict):
     name: str
     description: str | None = None
     goal: str | None = Field(default=None, description="The task handed to Mother (the root agent).")
-    workdir: str = Field(default="./workspace", description="Where agents work, relative to this file.")
+    workdir: str = Field(
+        default=".", description="Where agents work, relative to the project folder (the one holding .hadley/)."
+    )
+    plan_approval: bool = Field(
+        default=False, description="Pause after Mother writes her plan until the user approves it."
+    )
     root: str = Field(default="mother", description="The agent that receives the goal.")
     defaults: dict = Field(default_factory=dict, description="Default values applied to every agent.")
     limits: Limits = Field(default_factory=Limits)
@@ -247,7 +253,11 @@ class Project(_Strict):
 
 
 class LoadedProject(BaseModel):
-    """A validated project plus where it came from."""
+    """A validated project plus where it came from.
+
+    Layout:  <project>/.hadley/hadley.yaml   (skills and paths in it are relative to .hadley/)
+             <project>/                       (default workdir)
+    """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -255,24 +265,43 @@ class LoadedProject(BaseModel):
     path: Path  # the hadley.yaml file
 
     @property
-    def base_dir(self) -> Path:
+    def hadley_dir(self) -> Path:
         return self.path.parent
 
     @property
+    def project_dir(self) -> Path:
+        return self.hadley_dir.parent
+
+    @property
     def workdir(self) -> Path:
-        return (self.base_dir / self.project.workdir).resolve()
+        return (self.project_dir / self.project.workdir).resolve()
 
     def skill_dir(self, skill: Skill) -> Path:
-        return (self.base_dir / skill.path).resolve()
+        return (self.hadley_dir / skill.path).resolve()
 
 
 def find_project_file(path: str | Path | None) -> Path:
-    p = Path(path) if path else Path.cwd()
-    if p.is_dir():
-        p = p / DEFAULT_FILENAME
-    if not p.exists():
-        raise FileNotFoundError(f"no project file at {p} (run `hadley init` to create one)")
-    return p.resolve()
+    """Locate .hadley/hadley.yaml.
+
+    With no path, look in the current folder and its parents (like git). A folder
+    argument means that project folder; a file argument is used as is.
+    """
+    if path:
+        p = Path(path).expanduser()
+        if p.is_file():
+            return p.resolve()
+        f = p / HADLEY_DIR / DEFAULT_FILENAME
+        if f.is_file():
+            return f.resolve()
+        if p.name == HADLEY_DIR and (p / DEFAULT_FILENAME).is_file():
+            return (p / DEFAULT_FILENAME).resolve()
+        raise FileNotFoundError(f"no Hadley project in {p} (run `hadley init` there to create one)")
+    here = Path.cwd().resolve()
+    for d in (here, *here.parents):
+        f = d / HADLEY_DIR / DEFAULT_FILENAME
+        if f.is_file():
+            return f
+    raise FileNotFoundError("no Hadley project here or in any parent folder (run `hadley init` to create one)")
 
 
 def parse_project(data: dict) -> Project:
@@ -298,8 +327,8 @@ GOAL_PLACEHOLDER = "Describe what you want done."
 
 _HEADER = (
     """\
-# Hadley project file. Share this file (plus any skill folders) and anyone
-# gets the exact same agent tree.
+# Hadley project file. Share the .hadley/ folder (this file plus any skill
+# folders) and anyone gets the exact same agent tree.
 version: 1
 name: {name}
 description: A short description of the project.
@@ -310,7 +339,8 @@ goal: |
     + GOAL_PLACEHOLDER
     + """
 
-workdir: ./workspace   # where agents read and write files
+workdir: .             # where agents work: the project folder (the one holding .hadley/)
+plan_approval: false   # true: pause after Mother writes her plan until you approve it
 root: mother           # Mother: the agent that receives the task
 
 defaults:
@@ -360,7 +390,7 @@ agents:
     can_call: [coder, reviewer, tester]
 
   coder:
-    purpose: Implement one clearly scoped task in the workdir.
+    purpose: Implement one clearly scoped task in the project.
     model: sonnet
     effort: medium
     can_call: [tester]
