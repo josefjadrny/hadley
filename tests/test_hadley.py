@@ -481,7 +481,7 @@ async def test_mother_writes_plan_and_run_is_archived(env):
     r = store.get_run(run.id)
     assert r.status == "done", r.error
     hd = env / ".hadley"
-    assert "step one" in (hd / "plan.md").read_text()
+    assert not (hd / "plan.md").exists()  # moved to the archive: the next run starts fresh
     archived = hd / "runs" / str(run.id)
     assert "step two" in (archived / "plan.md").read_text()
     assert "mother done" in (archived / "report.md").read_text()
@@ -696,8 +696,8 @@ def test_init_with_own_plan(env, monkeypatch):
     d = env / "proj"
     res = _cli(["init", str(d)], env, monkeypatch, input=f"\n{mine}\n")
     assert res.exit_code == 0, res.output
-    assert (d / ".hadley" / "plan.md").read_text().startswith("- [ ] step one")
     r = Store().list_runs(limit=1)[0]
+    assert (d / ".hadley" / "runs" / str(r.id) / "plan.md").read_text().startswith("- [ ] step one")
     assert r.goal == cli.PLAN_GOAL and r.plan_state == "active" and r.status == "done"
     first = [c for c in calls(env) if c["agent"] == "mother"][0]
     assert "given you a plan" in first["prompt"]
@@ -736,3 +736,19 @@ def test_answer_command(env, monkeypatch):
     assert res.exit_code == 0, res.output
     r = store.get_run(r.id)
     assert r.answer == "blue" and r.status == "running"
+
+
+def test_finished_run_moves_its_plan_to_the_archive(env):
+    from hadley import project_files
+
+    store, run = make_run(env, "PLAN - [x] one")
+    project_files.write_plan(env / ".hadley", "- [x] one")
+    store.update_run(run.id, status="done", result="ok")
+    project_files.archive_run(store.get_run(run.id))
+    assert not (env / ".hadley" / "plan.md").exists()
+    assert (env / ".hadley" / "runs" / str(run.id) / "plan.md").read_text().startswith("- [x] one")
+
+    project_files.write_plan(env / ".hadley", "- [ ] two")
+    store.update_run(run.id, status="failed", error="boom")
+    project_files.archive_run(store.get_run(run.id))
+    assert (env / ".hadley" / "plan.md").exists()  # kept: a failed run can be continued

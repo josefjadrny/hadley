@@ -50,7 +50,11 @@ def write_plan(hadley_dir: Path, text: str) -> None:
 
 
 def archive_run(run: Run) -> Path | None:
-    """Keep the plan and the final report of a finished run under .hadley/runs/<id>/."""
+    """Keep the plan and the final report of a finished run under .hadley/runs/<id>/.
+
+    The plan of a done or cancelled run moves there, so the next run starts fresh. A failed run
+    leaves its plan in place, so you can carry on from it (`hadley run --from-plan`).
+    """
     hd = hadley_dir_of(run)
     if not hd.is_dir():
         return None
@@ -59,6 +63,8 @@ def archive_run(run: Run) -> Path | None:
     plan = read_plan(hd)
     if plan:
         (dest / PLAN_FILE).write_text(plan)
+        if run.status in ("done", "cancelled"):
+            plan_path(hd).unlink(missing_ok=True)
     report = run.result or run.error
     if report:
         (dest / REPORT_FILE).write_text(f"# Run {run.id}: {run.status}\n\n{report.rstrip()}\n")

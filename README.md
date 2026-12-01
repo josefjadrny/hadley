@@ -70,7 +70,7 @@ run 3 (crm): done
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
 | Agents either have no tools, or all of your tools, including your mail. | Each agent gets only the MCP servers it needs: a browser for the tester, nothing extra for the coder. |
-| You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time, and approve before work starts if you like. |
+| You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time and approve before work starts. When she's unsure, she asks you instead of guessing. |
 | Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
 
 ## Who is it for?
@@ -174,7 +174,7 @@ my-project/                 ← your project; the agents work here
 ├── .hadley/                ← everything Hadley keeps in your project
 │   ├── hadley.yaml         ← the team and the task
 │   ├── skills/             ← skills for your agents (optional)
-│   ├── plan.md             ← Mother's plan for the current run
+│   ├── plan.md             ← the plan of the current run (yours or Mother's)
 │   ├── runs/<id>/          ← archive: plan.md and report.md of each finished run
 │   └── .gitignore          ← ignores runs/
 ├── src/ ...
@@ -194,7 +194,7 @@ my-project/                 ← your project; the agents work here
 | Concept | Meaning |
 |---|---|
 | **Project** | A folder with a `.hadley/` inside. You can have as many as you like, and different projects can run at the same time. |
-| **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, and writes the final report. |
+| **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, asks you when she's unsure, and writes the final report. |
 | **Team** | The other agents, each with a purpose, model, effort, skills, MCP servers and permissions. |
 | **Plan** | Mother's checklist of steps and who does them, kept in `.hadley/plan.md`. Only Mother can change it (other agents get no plan tools), and you can read or edit it. |
 | **`can_call`** | Who may delegate to whom. Hadley enforces it: an agent cannot reach anyone outside its list. |
@@ -333,7 +333,8 @@ Notes:
 - Agents also load your normal Claude Code setup: user-level settings, skills, plugins, and any
   `CLAUDE.md` in the workdir or its parent folders. Hadley adds each agent's own skills on top.
   Skills are copied for each agent, so an agent sees only its own.
-- `hadley run` refuses to start while `goal` is still the placeholder text from `hadley init`.
+- `hadley run` refuses to start while `goal` is still the placeholder text from `hadley init`,
+  unless you start from a plan (`--plan`, `--from-plan`); the goal is then "Carry out the plan."
 
 </details>
 
@@ -383,8 +384,8 @@ Notes:
 | **A report is very long** | Agents are asked to keep reports short and put details in files. Anything over `limits.max_report_chars` is cut off, so one report can't fill Mother's context. |
 | **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
 | **Mother has a question** (`interactive: true`) | The run pauses. In `hadley run` you answer right in the terminal; otherwise `hadley status` shows the question and `hadley answer "…"` replies. Mother continues in the same conversation. With `interactive: false` she never asks and lists her assumptions in the report. |
-| **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. `hadley resume` (or `a` in the TUI) approves, and Mother re-reads the plan, including your edits. |
-| **A run finishes or is cancelled** | Its plan and final report are copied to `.hadley/runs/<id>/`. The next run starts a fresh plan, unless you use `--from-plan`. |
+| **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. In `hadley run` she shows it and Enter approves; otherwise `hadley resume` (or `a` in the TUI) approves. She re-reads the plan, including your edits. |
+| **A run finishes or is cancelled** | Its plan and final report move to `.hadley/runs/<id>/`, so the next run starts fresh. Reuse an old plan with `hadley run --plan .hadley/runs/<id>/plan.md`. A failed run keeps its plan in place: `hadley resume` retries it, `hadley run --from-plan` starts over from it. |
 
 ---
 
