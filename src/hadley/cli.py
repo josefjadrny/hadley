@@ -69,6 +69,14 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _ask(text: str) -> str:
+    """Ask for a line of text. Loads readline first, so arrow keys and history edit the line
+    instead of typing escape codes like ^[[D."""
+    with contextlib.suppress(ImportError):
+        import readline  # noqa: F401
+    return typer.prompt(text, default="", show_default=False).strip()
+
+
 def _open_question(r: Run) -> bool:
     return bool(r.question) and r.answer is None
 
@@ -88,7 +96,7 @@ def _set_answer(store: Store, r: Run, text: str) -> None:
 def _prompt_answer(store: Store, r: Run) -> bool:
     """Ask the user for the answer to Mother's question in the terminal. False if they skip it."""
     _show_question(r)
-    text = typer.prompt("Your answer (Enter to answer later)", default="", show_default=False).strip()
+    text = _ask("Your answer (Enter to answer later)")
     if not text:
         return False
     _set_answer(store, r, text)
@@ -293,18 +301,10 @@ def init(
     ask = _interactive() and not no_input
     if ask and goal is None:
         typer.echo()
-        goal = typer.prompt(
-            "What should Mother do? Describe the task (Enter to write it into the file later)",
-            default="",
-            show_default=False,
-        ).strip()
+        goal = _ask("What should Mother do? Describe the task (Enter to write it into the file later)")
     if ask and plan_file is None:
         while True:
-            given = typer.prompt(
-                "Do you already have a plan? Path to a Markdown file (Enter: Mother writes the plan)",
-                default="",
-                show_default=False,
-            ).strip()
+            given = _ask("Do you already have a plan? Path to a Markdown file (Enter: Mother writes the plan)")
             if not given or Path(given).expanduser().is_file():
                 plan_file = Path(given) if given else None
                 break
