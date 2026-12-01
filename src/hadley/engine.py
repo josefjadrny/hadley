@@ -14,6 +14,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -80,7 +81,7 @@ def run_claimed(run_id: int) -> bool:
 
 
 def build_plugin_dir(run_id: int, agent_name: str, skills: list[Path]) -> Path | None:
-    """Expose an agent's skill folders to Claude Code as a session-only plugin."""
+    """Expose an agent's skill folders to Claude Code as a session-only plugin (in Hadley's state)."""
     if not skills:
         return None
     root = paths.run_dir(run_id) / "plugins" / agent_name
@@ -95,15 +96,17 @@ def build_plugin_dir(run_id: int, agent_name: str, skills: list[Path]) -> Path |
             indent=2,
         )
     )
+    # Copy (not link) the skills: agents are denied file access inside .hadley/, and Claude Code
+    # resolves links, so a linked skill could load SKILL.md but not read its other files.
+    # A fresh copy at every agent start also picks up edits to the skills.
     skills_dir = root / "skills"
-    skills_dir.mkdir(exist_ok=True)
-    for link in skills_dir.iterdir():
-        if link.is_symlink():
-            link.unlink()
+    if skills_dir.is_symlink() or skills_dir.is_file():
+        skills_dir.unlink()
+    elif skills_dir.exists():
+        shutil.rmtree(skills_dir)
+    skills_dir.mkdir()
     for src in skills:
-        target = skills_dir / src.name
-        if not target.exists():
-            target.symlink_to(src, target_is_directory=True)
+        shutil.copytree(src, skills_dir / src.name, symlinks=False)
     return root
 
 

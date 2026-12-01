@@ -248,9 +248,16 @@ def test_skills_plugin_dir(env, tmp_path):
     sk = tmp_path / "skills" / "style"
     sk.mkdir(parents=True)
     (sk / "SKILL.md").write_text("---\nname: style\ndescription: d\n---\nbody")
+    (sk / "reference.md").write_text("v1")
     d = build_plugin_dir(1, "coder", [sk])
     assert (d / ".claude-plugin" / "plugin.json").exists()
-    assert (d / "skills" / "style" / "SKILL.md").exists()
+    copied = d / "skills" / "style"
+    assert (copied / "SKILL.md").exists() and (copied / "reference.md").read_text() == "v1"
+    # a real copy outside the skill folder (agents may not read .hadley/), refreshed on each start
+    assert not copied.is_symlink() and copied.resolve() != sk.resolve()
+    (sk / "reference.md").write_text("v2")
+    build_plugin_dir(1, "coder", [sk])
+    assert (copied / "reference.md").read_text() == "v2"
     assert build_plugin_dir(1, "x", []) is None
 
 
