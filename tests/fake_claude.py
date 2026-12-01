@@ -8,6 +8,8 @@ tool over MCP. Behaviour is driven by the task text:
   PLAN <text>                  call plan_write with <text> (`|` becomes a newline)
   LIMIT_ONCE ...               (task prefix) first attempt hits a usage limit
   FAIL_ONCE ...                (task prefix) first attempt fails with an error
+  OVERFLOW_ONCE ...            (task prefix) first session runs out of context
+  LONG_REPORT ...              (task prefix) return a 10,000-character report
 """
 
 import asyncio
@@ -108,6 +110,20 @@ def main():
         )
         sys.exit(1)
 
+    flag = STATE / "overflowed"
+    if task.startswith("OVERFLOW_ONCE") and not flag.exists():
+        flag.write_text(sid)
+        out(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": True,
+                "session_id": sid,
+                "result": "Prompt is too long",
+            }
+        )
+        sys.exit(1)
+
     reports = []
     mcp_cfg = arg("--mcp-config")
     allowed = arg("--allowedTools") or ""
@@ -146,6 +162,8 @@ def main():
     result = f"{agent} done: {task.splitlines()[0][:40]}"
     if reports:
         result += " | " + " | ".join(reports)
+    if task.startswith("LONG_REPORT"):
+        result += " " + "x" * 10_000
     if resumed:
         result += " | resumed with: " + " ".join(prompt.split())[:300]
     out(

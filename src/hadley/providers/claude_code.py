@@ -27,6 +27,12 @@ _LIMIT_RE = re.compile(
     r"(usage limit|rate limit|hit your limit|limit reached|out of (extra )?usage|resets? at|resets \d)",
     re.IGNORECASE,
 )
+# The conversation no longer fits the model's context, even after compaction.
+_CONTEXT_RE = re.compile(
+    r"(prompt is too long|context (window|length) (exceeded|is full)|exceeds? the (model's )?context|"
+    r"maximum context length|too many tokens|conversation (is )?too long)",
+    re.IGNORECASE,
+)
 _EPOCH_RE = re.compile(r"\|(\d{10})\b")
 _AUTH_RE = re.compile(r"(not logged in|please run /login|invalid api key|authentication)", re.IGNORECASE)
 
@@ -196,6 +202,8 @@ class ClaudeCodeProvider:
             return Outcome("done", session_id=sid, result=text, cost_usd=cost)
 
         blob = f"{text}\n{stderr}"
+        if not limit_seen and _CONTEXT_RE.search(blob):
+            return Outcome("context", session_id=sid, error=_short(blob.strip(), 400), cost_usd=cost)
         if limit_seen or _LIMIT_RE.search(blob):
             reset = rejected_reset
             if reset is None and (m := _EPOCH_RE.search(blob)):

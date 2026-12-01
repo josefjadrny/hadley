@@ -13,7 +13,7 @@ import asyncio
 
 from mcp.server.mcpserver import MCPServer
 
-from . import project_files
+from . import project_files, prompts
 from .config import parse_project
 from .store import JOB_FINAL, Job, Run, Store
 
@@ -75,7 +75,9 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
     store.update_job(child.id, delivered=1)
     finish_wait(store, caller.id)
     if child.status == "done":
-        return child.result or "(the agent returned an empty report)"
+        if not child.result:
+            return "(the agent returned an empty report)"
+        return prompts.clip_report(child.result, project.limits.max_report_chars)
     return f"ERROR: {project.label(agent)} {child.status}: {child.error or 'no details'}"
 
 

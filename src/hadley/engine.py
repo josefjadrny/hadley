@@ -244,8 +244,14 @@ class Engine:
             return  # still waiting on a child; resume once it finishes
         undelivered = [k for k in kids if not k.delivered]
         if undelivered:
+            project = parse_project(run.config)
             note = "\n\n---\n\n".join(
-                prompts.resume_after_child(parse_project(run.config).label(k.agent), k.status, k.result, k.error)
+                prompts.resume_after_child(
+                    project.label(k.agent),
+                    k.status,
+                    k.result and prompts.clip_report(k.result, project.limits.max_report_chars),
+                    k.error,
+                )
                 for k in undelivered
             )
             for k in undelivered:
@@ -255,7 +261,7 @@ class Engine:
         if job.session_id:
             self.store.update_job(job.id, status="queued", resume_note=note)
         else:
-            self.store.update_job(job.id, status="queued", resume_note=None)  # never started: fresh
+            self.store.update_job(job.id, status="queued")  # never started: fresh (keeps a fresh-start note)
 
     def _finish_run(self, run: Run, root: Job) -> None:
         status = "done" if root.status == "done" else "failed"
@@ -332,7 +338,8 @@ class Engine:
             resume, session_id = True, job.session_id
             prompt = job.resume_note or prompts.resume_after_interrupt(job.parent_id is None)
         else:
-            resume, session_id, prompt = False, str(uuid.uuid4()), job.task
+            # a fresh session; resume_note holds the task plus a hand-off after a context overflow
+            resume, session_id, prompt = False, str(uuid.uuid4()), job.resume_note or job.task
 
         fresh = self.store.get_run(run.id)
         if job.parent_id is None and fresh.plan_state == "approved":
@@ -400,7 +407,7 @@ class Engine:
                 job.id,
                 status="queued",
                 cost_usd=cost,
-                resume_note=prompts.resume_after_interrupt(job.parent_id is None) if sid else None,
+                resume_note=prompts.resume_after_interrupt(job.parent_id is None) if sid else job.resume_note,
                 session_id=sid,
                 attempts=max(0, job.attempts - 1),
             )
@@ -408,11 +415,23 @@ class Engine:
             self._log(run, job, "limit", self._pause_text(self.store.get_run(run.id)))
             return
 
+        if out.kind == "context" and job.attempts <= project.limits.retries:
+            # resuming would hit the same wall: start a new conversation from the task and the files
+            self._log(run, job, "error", f"{project.alias(job.agent)} ran out of context; starting a fresh session")
+            self.store.update_job(
+                job.id,
+                status="queued",
+                cost_usd=cost,
+                session_id=None,
+                resume_note=prompts.fresh_start_after_overflow(job.task, job.parent_id is None),
+            )
+            return
+
         # error (or limit with on_usage_limit: fail)
         if out.kind == "error" and job.attempts <= project.limits.retries:
             self._log(run, job, "error", f"{out.error} (retrying, attempt {job.attempts + 1})")
             await asyncio.sleep(min(60.0, self.retry_backoff * job.attempts))
-            note = prompts.RETRY_AFTER_ERROR.format(error=out.error) if sid else None
+            note = prompts.RETRY_AFTER_ERROR.format(error=out.error) if sid else job.resume_note
             self.store.update_job(job.id, status="queued", cost_usd=cost, resume_note=note, session_id=sid)
             return
         self.store.update_job(

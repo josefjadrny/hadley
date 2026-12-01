@@ -13,7 +13,7 @@ from typing import Literal, Protocol
 
 from ..config import Agent
 
-OutcomeKind = Literal["done", "limit", "error"]
+OutcomeKind = Literal["done", "limit", "context", "error"]  # context: the conversation outgrew the model
 
 
 @dataclass

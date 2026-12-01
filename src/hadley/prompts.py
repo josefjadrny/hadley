@@ -32,6 +32,8 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "self-contained: the goal, the relevant files or decisions, and what 'done' means.\n"
             "- Delegation is sequential: the call returns when that agent finishes, with its report.\n"
             "- Check each report before relying on it. Send follow-up tasks when something is missing.\n"
+            "- Ask for short reports. Anything long (designs, logs, findings) should be written to files "
+            "in the working directory, so you can open just what you need.\n"
             "- Everyone works in the same working directory, so files written by one agent are "
             "visible to the next."
         )
@@ -42,7 +44,10 @@ def system_prompt(project: Project, agent_name: str) -> str:
             "approach, then a checklist with one line per step and who does it, e.g. "
             "'- [ ] Design the data model (Ash)'. Write it before you start the work, tick steps off "
             "and adjust it as reports come in. The user follows your progress through this plan. "
-            "Only you have these tools: give other agents the parts they need in their task text."
+            "Only you have these tools: give other agents the parts they need in their task text.\n\n"
+            "On a long project your older conversation gets summarised to save room, and details fade. "
+            "The plan and the files in the working directory are the record of what is done, not your "
+            "memory: whenever you are unsure what comes next, call `plan_read` first."
         )
         if project.plan_approval:
             plan += (
@@ -59,9 +64,11 @@ def system_prompt(project: Project, agent_name: str) -> str:
     else:
         parts.append(
             "Another agent gave you this task and is waiting for your answer. Do the task, then end "
-            "with a short report for that agent: what you did, which files changed, results of any "
-            "checks you ran, and open problems. If the task is unclear or impossible, say so in the "
-            "report rather than guessing."
+            f"with a short report for that agent (well under {project.limits.max_report_chars} characters; "
+            "longer reports are cut off): what you did, which files changed, results of any checks you "
+            "ran, and open problems. Put anything long (designs, logs, full findings) in files in the "
+            "working directory and name them in the report. If the task is unclear or impossible, say "
+            "so in the report rather than guessing."
         )
     parts.append(
         f"The `{HADLEY_DIR}/` folder belongs to Hadley (its configuration and the plan). Do not read, "
@@ -111,3 +118,25 @@ RETRY_AFTER_ERROR = (
     "[Hadley] The previous attempt stopped with an error: {error}\n"
     "Continue the task. Check the working directory for work already done."
 )
+
+
+def fresh_start_after_overflow(task: str, is_root: bool) -> str:
+    """Prompt for a new session after the previous one outgrew the model's context."""
+    note = (
+        "[Hadley] You worked on this task before, but that conversation grew too long for the model and "
+        "could not continue, so this is a fresh start. Work already done is in the working directory: "
+        "check it first and continue from there rather than starting over."
+    )
+    if is_root:
+        note += " Read your plan with `plan_read` before anything else."
+    return f"{task.rstrip()}\n\n{note}"
+
+
+def clip_report(text: str, limit: int) -> str:
+    """Keep a report within `limit` characters so it does not flood the caller's context."""
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit].rstrip() + f"\n\n[Hadley: report cut at {limit} of {len(text)} characters. Ask the agent to put "
+        "details in files in the working directory.]"
+    )

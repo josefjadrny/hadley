@@ -149,6 +149,11 @@ class Limits(_Strict):
     max_depth: int = Field(default=4, ge=1, description="Max delegation depth below Mother.")
     max_jobs: int = Field(default=100, ge=1, description="Max agent invocations per run.")
     retries: int = Field(default=2, ge=0, description="Retries for a failed agent invocation.")
+    max_report_chars: int = Field(
+        default=6000,
+        ge=500,
+        description="Reports longer than this are cut before they reach the calling agent.",
+    )
     on_usage_limit: Literal["pause", "fail"] = "pause"
     limit_retry_minutes: int = Field(default=15, ge=1, description="Wait time when a limit hit carries no reset time.")
 

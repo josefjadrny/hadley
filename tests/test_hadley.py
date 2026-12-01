@@ -216,6 +216,50 @@ async def test_error_exhausts_retries(env):
     assert store.get_run(run.id).status == "failed"
 
 
+def test_context_overflow_detection():
+    o = ClaudeCodeProvider._outcome(
+        {"type": "result", "is_error": True, "result": "Prompt is too long"}, "s", 1, "", False, None
+    )
+    assert o.kind == "context"
+
+
+async def test_context_overflow_starts_a_fresh_session(env):
+    store, run = make_run(env, "DELEGATE coder OVERFLOW_ONCE big job")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    coder = [c for c in calls(env) if c["agent"] == "coder"]
+    assert len(coder) == 2
+    assert not coder[1]["resumed"] and coder[1]["sid"] != coder[0]["sid"]
+    assert coder[1]["prompt"].startswith("OVERFLOW_ONCE big job")
+    assert "fresh start" in coder[1]["prompt"] and "plan_read" not in coder[1]["prompt"]
+    assert any("ran out of context" in e.text for e in store.events(run.id))
+
+
+async def test_mother_fresh_start_reads_plan(env):
+    store, run = make_run(env, "OVERFLOW_ONCE lead it")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert "plan_read" in calls(env)[1]["prompt"]
+
+
+async def test_long_report_is_cut(env):
+    store, run = make_run(env, "DELEGATE coder LONG_REPORT write", limits={"retries": 1, "max_report_chars": 1000})
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    assert "report cut at 1000 of" in r.result
+    assert len(store.jobs_for_run(run.id)[1].result) > 10_000  # full text kept for the user
+
+
+def test_prompts_ask_for_short_reports():
+    p = parse_project(project_dict())
+    from hadley.prompts import system_prompt
+
+    assert "longer reports are cut off" in system_prompt(p, "coder")
+    assert "call `plan_read` first" in system_prompt(p, "mother")
+
+
 async def test_recovery_after_restart(env):
     """Engine died while mother waited on coder, and coder finished afterwards."""
     store, run = make_run(env, "lead task")

@@ -219,6 +219,7 @@ limits:
   max_depth: 4                 # how deep delegation may go below Mother
   max_jobs: 100                # agent jobs per run
   retries: 2                   # retries when an agent fails
+  max_report_chars: 6000       # longer reports are cut before they reach the caller
   on_usage_limit: pause        # pause until the window reopens, or: fail
   limit_retry_minutes: 15      # wait time when a limit carries no reset time
 
@@ -329,6 +330,8 @@ Notes:
 | **An agent was mid-step** | That one step is lost; finished work and files are kept. The agent is told it was interrupted and checks the workdir. |
 | **A restart hit while a parent waited on a child** | The child continues first. Then the parent is resumed and given the child's report, so the delegation is not repeated. |
 | **An agent fails** | It is retried (`limits.retries`) in the same session. After that the job fails, and the parent receives the error and decides what to do. |
+| **An agent runs out of context** | Long conversations are summarised automatically (`context_window` sets when). If one still outgrows the model, Hadley starts that agent in a **new session** with its original task and a note to continue from the files already in the workdir. Mother re-reads her plan first. |
+| **A report is very long** | Agents are asked to keep reports short and put details in files. Anything over `limits.max_report_chars` is cut off, so one report can't fill Mother's context. |
 | **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
 | **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. `hadley resume` (or `a` in the TUI) approves, and Mother re-reads the plan, including your edits. |
 | **A run finishes or is cancelled** | Its plan and final report are copied to `.hadley/runs/<id>/`. The next run starts a fresh plan, unless you use `--from-plan`. |
