@@ -40,11 +40,14 @@ From a checkout: `uv tool install .` (or `pip install -e '.[dev]'` for developme
 ## Quick start
 
 ```bash
-hadley init my-crm          # writes my-crm/hadley.yaml with Mother, coder, reviewer, tester
-$EDITOR my-crm/hadley.yaml  # set the goal, adjust the team
-hadley validate my-crm      # checks the file and prints the agent tree
-hadley run my-crm           # runs in the foreground and streams what agents do
+hadley init my-project          # writes my-project/hadley.yaml with just Mother
+$EDITOR my-project/hadley.yaml  # set the goal; add agents when you want a team
+hadley validate my-project      # checks the file and prints the agent tree
+hadley run my-project           # runs in the foreground and streams what agents do
 ```
+
+Mother on her own can do anything the goal needs: research, analysis, writing or code. For a
+ready-made software team (Mother, coder, reviewer, tester), use `hadley init my-crm -t coding`.
 
 Press Ctrl-C at any time. State is saved, and `hadley resume` continues in the same sessions.
 
@@ -52,7 +55,7 @@ To let runs continue in the background and after reboots:
 
 ```bash
 hadley service install      # systemd user unit on Linux, launchd agent on macOS
-hadley run my-crm --detach  # queue it for the service
+hadley run my-project --detach  # queue it for the service
 hadley tui                  # live dashboard (p = pause, r = resume, q = quit)
 ```
 
@@ -63,7 +66,7 @@ run `sudo loginctl enable-linger $USER`.
 
 | Command | What it does |
 |---|---|
-| `hadley init [dir]` | Create a starter `hadley.yaml` |
+| `hadley init [dir] [-t minimal\|coding]` | Create a starter `hadley.yaml` (Mother only by default) |
 | `hadley validate [path]` | Validate a project file and show its agent tree |
 | `hadley run [path] [-g GOAL] [-d]` | Start a run (foreground, or `-d` for the service) |
 | `hadley status [run]` | List runs, or show one run's job tree |

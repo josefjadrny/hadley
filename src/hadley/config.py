@@ -217,7 +217,10 @@ def load_project(path: str | Path | None = None) -> LoadedProject:
     return lp
 
 
-TEMPLATE = """\
+GOAL_PLACEHOLDER = "Describe what you want done."
+
+_HEADER = (
+    """\
 # Hadley project file. Share this file (plus any skill folders) and anyone
 # gets the exact same agent tree.
 version: 1
@@ -226,7 +229,9 @@ description: A short description of the project.
 
 # The main prompt handed to the root agent. Override with `hadley run --goal`.
 goal: |
-  Build ...
+  """
+    + GOAL_PLACEHOLDER
+    + """
 
 workdir: ./workspace   # where agents read and write files
 root: mother           # the agent that receives the goal
@@ -242,7 +247,29 @@ limits:
   max_jobs: 100
   retries: 2
   on_usage_limit: pause   # pause until the usage window resets, or: fail
+"""
+)
 
+TEMPLATES = {
+    # Just Mother: research, analysis, writing, coding, whatever the goal needs.
+    "minimal": _HEADER
+    + """
+agents:
+  mother:
+    purpose: Own the goal and work on it until it is done, then report the results.
+    model: opus
+    effort: high
+    # To give Mother a team, add agents below and list them here, e.g.:
+    # can_call: [researcher]
+
+  # researcher:
+  #   purpose: Investigate one question in depth and report findings with sources.
+  #   model: sonnet
+  #   effort: medium
+""",
+    # A software team: Mother plans and delegates, specialists build, test and review.
+    "coding": _HEADER
+    + """
 agents:
   mother:
     purpose: Plan the work, split it into tasks, delegate, check results, and report.
@@ -268,4 +295,5 @@ agents:
     purpose: Write and run tests for a described change and report failures precisely.
     model: sonnet
     effort: medium
-"""
+""",
+}

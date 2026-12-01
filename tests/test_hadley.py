@@ -245,3 +245,15 @@ def test_skills_plugin_dir(env, tmp_path):
     assert (d / ".claude-plugin" / "plugin.json").exists()
     assert (d / "skills" / "style" / "SKILL.md").exists()
     assert build_plugin_dir(1, "x", []) is None
+
+
+@pytest.mark.parametrize("template", ["minimal", "coding"])
+def test_init_templates_are_valid(template):
+    import yaml
+
+    from hadley.config import TEMPLATES
+
+    p = parse_project(yaml.safe_load(TEMPLATES[template].format(name="x")))
+    assert p.root == "mother"
+    if template == "minimal":
+        assert list(p.agents) == ["mother"] and not p.agents["mother"].can_call

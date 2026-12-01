@@ -11,7 +11,7 @@ from pathlib import Path
 import typer
 
 from . import __version__, paths
-from .config import DEFAULT_FILENAME, TEMPLATE, load_project
+from .config import DEFAULT_FILENAME, GOAL_PLACEHOLDER, TEMPLATES, load_project
 from .engine import Engine, EngineLocked, acquire_engine_lock, engine_running
 from .providers import get_provider
 from .store import JOB_FINAL, Job, Run, Store
@@ -123,15 +123,20 @@ def _print_summary(run: Run) -> None:
 def init(
     directory: Path = typer.Argument(Path("."), help="Where to create hadley.yaml."),
     name: str | None = typer.Option(None, help="Project name (default: folder name)."),
+    template: str = typer.Option(
+        "minimal", "--template", "-t", help=f"Starter tree: {', '.join(TEMPLATES)}. minimal = Mother only."
+    ),
     force: bool = typer.Option(False, help="Overwrite an existing hadley.yaml."),
 ):
-    """Create a starter hadley.yaml with Mother, coder, reviewer and tester."""
+    """Create a starter hadley.yaml (by default with Mother only)."""
+    if template not in TEMPLATES:
+        _err(f"unknown template '{template}' (choose from: {', '.join(TEMPLATES)})")
     directory.mkdir(parents=True, exist_ok=True)
     f = directory / DEFAULT_FILENAME
     if f.exists() and not force:
         _err(f"{f} already exists (use --force to overwrite)")
     project_name = name or directory.resolve().name
-    f.write_text(TEMPLATE.format(name=project_name))
+    f.write_text(TEMPLATES[template].format(name=project_name))
     typer.echo(f"created {f}")
     typer.echo("Edit the goal and agents, then: hadley validate && hadley run")
 
@@ -172,7 +177,7 @@ def run(
         _err(str(e))
     p = lp.project
     text = (goal or p.goal or "").strip()
-    if not text or text == "Build ...":
+    if not text or text == GOAL_PLACEHOLDER:
         _err("no goal: set `goal:` in the project file or pass --goal")
     for name in {a.provider for a in p.agents.values()}:
         ok, msg = get_provider(name).check()
