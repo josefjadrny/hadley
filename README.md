@@ -1,9 +1,18 @@
-# Hadley
+<div align="center">
 
-**Hand a big task to a team of AI agents, then walk away.**
-Hadley runs a lead agent, *Mother*, and the specialists she delegates to. The team keeps working
-for hours, through usage limits and reboots, and the whole team is defined in one YAML file
-that you can share.
+<pre>
+██╗  ██╗  █████╗  ██████╗  ██╗      ███████╗ ██╗   ██╗
+██║  ██║ ██╔══██╗ ██╔══██╗ ██║      ██╔════╝ ╚██╗ ██╔╝
+███████║ ███████║ ██║  ██║ ██║      █████╗    ╚████╔╝
+██╔══██║ ██╔══██║ ██║  ██║ ██║      ██╔══╝     ╚██╔╝
+██║  ██║ ██║  ██║ ██████╔╝ ███████╗ ███████╗    ██║
+╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═════╝  ╚══════╝ ╚══════╝    ╚═╝
+    ·  A G E N T   C O L O N Y   C O N T R O L  ·
+</pre>
+
+### Hand a big task to a crew of AI agents. Then go to sleep.
+
+*Mother plans. The androids work. Nobody needs to watch.*
 
 [![CI](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml/badge.svg)](https://github.com/josefjadrny/hadley/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -14,6 +23,26 @@ that you can share.
 [What it solves](#what-problem-does-it-solve) · [Install](#install) · [Quick start](#quick-start) ·
 [Core ideas](#core-ideas) · [Commands](#commands) · [Project file](#the-project-file) ·
 [How it works](#how-it-works) · [Safety](#accounts-terms-and-safety)
+
+</div>
+
+```text
+▌ HADLEY ─ STATUS REPORT ─────────────────────────────────────────────────────
+▌ MOTHER ........... online. Holds the plan, gives the orders.
+▌ CREW ............. Ash · Bishop · Call · David · Walter · Andy · Rook
+▌ USAGE LIMIT ...... crew hibernates, wakes when the window reopens.
+▌ REBOOT ........... state restored from the log. Mission continues.
+▌ AIRLOCK .......... each agent gets only its own tools and skills.
+▌ MANIFEST ......... one .hadley/ folder. Commit it, and anyone gets the same crew.
+▌─────────────────────────────────────────────────────────────────────────────
+```
+
+Hadley runs a lead agent, **Mother**, and the specialist agents she delegates to. They keep
+working for hours, through usage limits and reboots, and the whole crew is defined in one YAML
+file you can share. Named after Hadley's Hope, the colony in *Aliens*. Agents get android names
+from the films unless you give them your own.
+
+#### Mission log
 
 ```text
 $ hadley run                                   # (output trimmed)
