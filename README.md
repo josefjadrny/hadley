@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hadley-banner.svg" width="100%" alt="Hadley: agent colony control, a multi-agent orchestrator for Claude Code">
+<img src="https://raw.githubusercontent.com/josefjadrny/hadley/main/docs/assets/hadley-banner.svg" width="100%" alt="Hadley: agent colony control, a multi-agent orchestrator for Claude Code">
 
 # Hadley
 
