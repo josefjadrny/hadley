@@ -1,227 +1,326 @@
 # Hadley
 
-**Run a tree of AI agents from one portable YAML file.**
+**Hand a big task to a team of AI agents, then walk away.**
+Hadley runs a lead agent, *Mother*, and the specialists she delegates to. The team keeps working
+for hours, through usage limits and reboots, and the whole team is defined in one YAML file
+that you can share.
 
-You describe a project and a team: a root agent (**Mother**) that owns the goal, and
-specialists she can hand work to (a coder, a reviewer, a tester, …), each with its own
-model, effort, context window and skills. You give Mother the main prompt ("build me a
-CRM with…") and she plans, delegates and checks the results until the goal is met.
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
+![Linux | macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-lightgrey)
 
+```text
+$ hadley run                                   # (output trimmed)
+run 3 created for project 'crm' (workdir ~/crm/workspace)
+    Mother delegate → Ash (architect) #2: Write DESIGN.md for a FastAPI + SQLite CRM…
+       Ash done     Ash finished
+    Mother delegate → Bishop (coder) #3: Implement contacts with search, following DESIGN.md…
+    Bishop delegate → Call (tester) #4: Run the test suite for the contacts router…
+      Call done     Call finished
+    Bishop limit    paused (usage limit) until 2026-12-02 03:00     ← you are asleep
+           info     usage window reopened, resuming
+    Bishop done     Bishop finished
+    Mother delegate → David (reviewer) #5: Review the contacts feature…
+     David done     David finished
+    Mother done     Mother finished
+
+run 3 (crm): done
 ```
-Mother [opus, high] - Own the goal. Plan, delegate, verify, report.
-├── Ash (architect) [opus, high] - Produce a concise technical design.
-├── Bishop (coder) [sonnet, medium] - Implement one scoped feature.
-│   └── Call (tester) [sonnet, medium] - Run tests, report failures.
-├── Call (tester) [sonnet, medium] - Run tests, report failures.
-└── David (reviewer) [opus, high] - Review changes; approve or list fixes.
-```
 
-- **Portable**: the whole tree lives in `hadley.yaml`. Send it to someone and they get the same tree.
-- **Enforced call graph**: an agent can only delegate to the agents listed in its `can_call`.
-- **Survives usage limits**: when your plan's usage window runs out, the run pauses and resumes
-  in the same agent sessions when the window resets.
-- **Survives reboots**: all state is in SQLite. Install the engine as a user service and runs carry on.
-- **Terminal first**: a CLI plus a live TUI dashboard. A web UI can be added on top of the same state.
-- **Extensible**: providers are plugins. Claude Code ships first; others (OpenAI, Gemini, raw APIs) can follow.
+---
 
-> Status: early alpha (v0.1). Delegation is sequential for now: one agent works at a time.
+## What problem does it solve?
+
+| Without Hadley | With Hadley |
+|---|---|
+| A big task doesn't fit in one chat. You keep re-prompting and copying context around. | You write the task once. Mother plans it, splits it up and hands the parts to her team. |
+| One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
+| You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
+| A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
+| Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team is one `hadley.yaml`. Commit it, share it, and others get the same setup. |
+
+## Who is it for?
+
+- **Developers** who want to hand off whole pieces of work, like a small app, a refactor or a
+  test suite, and come back to a result rather than a half-finished chat.
+- **Researchers, analysts and writers.** Mother on her own can investigate a topic, compare
+  options or draft a report. Agents are not just for code.
+- **People designing agent teams**, who want to try "planner + coder + reviewer" setups and
+  share them as a file.
+
+You need a [Claude Code](https://code.claude.com) setup: a Claude subscription or an API key.
+Hadley runs locally on Linux or macOS, for you, with your own account.
+
+**Not a fit (yet):** hosting agents for other people, running on Windows, or many agents
+working at the same moment (agents take turns for now; see the [roadmap](#roadmap)).
+
+---
 
 ## Install
 
-You need Python 3.10+ and [Claude Code](https://code.claude.com), signed in (run `claude` once).
+Requirements: Python 3.10+ and [Claude Code](https://code.claude.com), signed in (run `claude`
+once and log in).
 
 ```bash
-uv tool install git+https://github.com/<owner>/hadley     # or: pipx install git+https://github.com/<owner>/hadley
-hadley doctor
+uv tool install git+https://github.com/OWNER/hadley    # or: pipx install git+https://github.com/OWNER/hadley
+hadley doctor                                          # checks that everything is in place
 ```
 
-From a checkout: `uv tool install --editable .`. An editable install follows the checkout, so a
-`git pull` is all you need to update. A plain `uv tool install .` copies the code; update it
-with `uv tool install --force .` (or `uv tool upgrade hadley` when installed from git).
+<details>
+<summary>Installing from a local checkout, and updating</summary>
+
+```bash
+git clone https://github.com/OWNER/hadley && cd hadley
+uv tool install --editable .      # follows the checkout: `git pull` is all you need to update
+```
+
+- A non-editable install (`uv tool install .`) copies the code. Update it with
+  `uv tool install --force .`.
+- When installed from git, update with `uv tool upgrade hadley`.
+- `hadley version` prints the installed version.
+
+</details>
 
 ## Quick start
 
 ```bash
-hadley init my-project          # writes my-project/hadley.yaml with just Mother
-$EDITOR my-project/hadley.yaml  # set the goal; add agents when you want a team
-hadley validate my-project      # checks the file and prints the agent tree
-hadley run my-project           # runs in the foreground and streams what agents do
+hadley init my-project        # creates my-project/hadley.yaml with just Mother
+cd my-project
+$EDITOR hadley.yaml           # write your task under `goal:`
+hadley validate               # checks the file and prints the agent tree
+hadley run                    # starts working and streams what the agents do
 ```
 
-Mother on her own can do anything the goal needs: research, analysis, writing or code. For a
-ready-made software team (Mother, coder, reviewer, tester), use `hadley init my-crm -t coding`.
-
-Press Ctrl-C at any time. State is saved, and `hadley resume` continues in the same sessions.
-
-**Projects are folders.** Each folder with a `hadley.yaml` is a project, and you can have as many
-as you like. Inside a project folder, `run`, `status`, `logs`, `pause` and `resume` work on that
-project (`status --all` lists every project). Different projects can run at the same time, in
-several terminals or through the service. One project folder runs one task at a time, because
-two runs in the same workdir would overwrite each other's files.
-
-To let runs continue in the background and after reboots:
+- **Want a ready-made software team** (Mother + coder, reviewer, tester)? Use
+  `hadley init my-project -t coding`.
+- **Want to stop?** Press **Ctrl-C** at any time. Everything is saved, and `hadley resume`
+  continues where the agents stopped.
+- **Want it to run unattended**, in the background and after reboots? Install the service once,
+  then start runs with `-d`:
 
 ```bash
-hadley service install      # systemd user unit on Linux, launchd agent on macOS
-hadley run my-project --detach  # queue it for the service
-hadley tui                  # live dashboard (p = pause, r = resume, q = quit)
+hadley service install        # Linux: systemd user service · macOS: launchd agent
+hadley run -d                 # hand the run to the service and get your terminal back
+hadley tui                    # live dashboard: p = pause, r = resume, q = quit
 ```
 
-On Linux the user service starts when you log in. To start it at boot without logging in,
-run `sudo loginctl enable-linger $USER`.
+> **Linux:** the user service starts when you log in. To start it at boot without logging in,
+> run `sudo loginctl enable-linger $USER` once.
+
+---
+
+## Core ideas
+
+| Concept | Meaning |
+|---|---|
+| **Project** | A folder with a `hadley.yaml`. You can have as many as you like, and different projects can run at the same time. |
+| **Mother** | The root agent. She receives the task (`goal`), works on it herself or delegates, and writes the final report. |
+| **Team** | The other agents, each with a purpose, model, effort, skills and permissions. |
+| **`can_call`** | Who may delegate to whom. Hadley enforces it: an agent cannot reach anyone outside its list. |
+| **Run** | One execution of a project's task. It can be paused, resumed, retried or cancelled. One project runs one task at a time, because runs share the project's `workdir`. |
+| **Job** | One agent working on one task inside a run. Delegation creates child jobs, so a run is a tree of jobs. |
+
+**Agent names.** Every agent has an id (its key in the file) and a display name, `alias`.
+Without an alias, the root is **Mother** and the others are named, in file order, after the
+androids of the *Alien* films in release order: **Ash, Bishop, Call, David, Walter, Andy, Rook**
+(then Ash-2, …). Names come from the file, so everyone who opens a shared project sees the same
+names. Agents can delegate by id or by name.
+
+---
 
 ## Commands
 
+Inside a project folder, commands act on that project. Elsewhere they act on all projects. You
+can always pass a run number explicitly.
+
 | Command | What it does |
 |---|---|
-| `hadley init [dir] [-t minimal\|coding]` | Create a starter `hadley.yaml` (Mother only by default) |
-| `hadley validate [path]` | Validate a project file and show its agent tree |
-| `hadley run [path] [-g GOAL] [-d]` | Start a run (foreground, or `-d` for the service) |
-| `hadley status [run] [-a]` | List this folder's runs (`-a`: all projects), or show one run's job tree |
-| `hadley logs [run] [-f]` | Show or follow what agents did |
-| `hadley pause [run]` / `resume [run]` | Pause or resume (resume also retries a failed run) |
-| `hadley cancel run` | Cancel a run |
-| `hadley tui [run]` | Terminal dashboard |
-| `hadley daemon` | Run the engine in the foreground for all runs |
+| `hadley init [dir] [-t minimal\|coding] [--name N] [--force]` | Create a starter `hadley.yaml` (Mother only by default) |
+| `hadley validate [path]` | Check a project file, show its agent tree and check the provider |
+| `hadley run [path] [-g TASK] [-d]` | Start a run. `-g` overrides `goal:`; `-d` hands it to the service |
+| `hadley status [run] [-a]` | List runs (`-a`: all projects), or show one run's job tree and cost |
+| `hadley logs [run] [-f] [-n N]` | Show the last N events; `-f` keeps following |
+| `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
+| `hadley resume [run] [-d]` | Resume a paused or interrupted run; also retries a failed one |
+| `hadley cancel RUN` | Cancel a run for good |
+| `hadley tui [run]` | Live terminal dashboard |
 | `hadley service install\|uninstall\|status` | Manage the background service |
+| `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley doctor` | Check the setup |
+| `hadley version` | Print the version |
+
+---
 
 ## The project file
+
+A complete example with every option. Only `name`, `agents` and each agent's `purpose` are
+required; the rest have sensible defaults.
 
 ```yaml
 version: 1
 name: crm
 description: A small self-hosted CRM.
-goal: |
+goal: |                        # the task you hand to Mother
   Build a CRM web app with contacts, a deals pipeline and a dashboard.
-workdir: ./workspace       # where agents work (relative to this file)
-root: mother               # Mother: the agent that receives the task
+workdir: ./workspace           # where agents work, relative to this file
+root: mother                   # which agent is Mother
 
-defaults:                  # applied to every agent unless it overrides them
+defaults:                      # applied to every agent unless the agent overrides it
   provider: claude-code
   permission_mode: bypassPermissions
 
 limits:
-  max_depth: 4             # how deep delegation may go below Mother
-  max_jobs: 100            # agent invocations per run
-  retries: 2               # retries for a failed invocation
-  on_usage_limit: pause    # pause until the window resets, or: fail
-  limit_retry_minutes: 15  # wait when a limit hit carries no reset time
+  max_depth: 4                 # how deep delegation may go below Mother
+  max_jobs: 100                # agent jobs per run
+  retries: 2                   # retries when an agent fails
+  on_usage_limit: pause        # pause until the window reopens, or: fail
+  limit_retry_minutes: 15      # wait time when a limit carries no reset time
 
 agents:
   mother:
-    purpose: Plan, delegate, verify, report.      # required: shown to the agent and its callers
-    alias: Mother                                 # optional display name (see below)
-    instructions: Do not write code yourself.     # optional extra system prompt
-    model: opus                                   # alias or full model id
-    effort: high                                  # low | medium | high | xhigh | max
-    context_window: auto                          # auto, or a token count >= 100000
+    purpose: Plan, delegate, verify, report.
+    instructions: Do not write code yourself.
+    model: opus
+    effort: high
     can_call: [coder, reviewer]
   coder:
+    alias: Rosie                 # optional display name (default: Ash, Bishop, ...)
     purpose: Implement one scoped task.
     model: sonnet
+    effort: medium
+    context_window: 200000
     skills:
-      - path: ./skills/python-style               # a folder with SKILL.md
+      - path: ./skills/python-style
         purpose: House style for Python code.
-    allowed_tools: ["Bash(npm *)"]                # optional, passed to the provider
+    allowed_tools: ["Bash(npm *)"]
     disallowed_tools: ["WebFetch"]
     can_call: [tester]
   reviewer:
-    purpose: Review changes.
+    purpose: Review changes; approve or list required fixes.
   tester:
-    purpose: Run tests.
+    purpose: Run the tests and report failures.
 ```
 
-A full example is in [`examples/crm`](examples/crm).
+A full working example is in [`examples/crm`](examples/crm).
+
+<details>
+<summary><b>Agent options reference</b></summary>
+
+| Field | Default | Meaning |
+|---|---|---|
+| `purpose` | *(required)* | What the agent is for. Shown to the agent and to everyone who can call it. |
+| `alias` | Mother / Ash, Bishop, … | Display name, unique within the project. |
+| `instructions` | – | Extra text added to the agent's system prompt. |
+| `provider` | `claude-code` | Which backend runs the agent. |
+| `model` | your Claude Code default | Alias (`opus`, `sonnet`, `haiku`, `fable`) or a full model id. |
+| `effort` | your Claude Code default | `low`, `medium`, `high`, `xhigh` or `max`. |
+| `context_window` | Claude Code default | `auto` or a token count of 100000 or more. Sets when the agent compacts (summarises) its context. |
+| `skills` | – | Skill folders (each with a `SKILL.md`), as a path or `{path, purpose}`. Paths are relative to the project file. |
+| `can_call` | – | Agents this one may delegate to. A shared callee is fine; cycles are allowed and are limited by `max_depth`. |
+| `permission_mode` | Claude Code default | `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`. |
+| `allowed_tools` / `disallowed_tools` | – | Tool rules passed to Claude Code, e.g. `"Bash(git *)"`. |
 
 Notes:
 
-- Every agent has an id (the key under `agents`) and a display name, `alias`. Without an alias,
-  the root agent is called **Mother** and the others are named, in file order, after the androids
-  of the Alien films in release order: Ash, Bishop, Call, David, Walter, Andy, Rook (then Ash-2,
-  ...). Names come from the file, so a shared project shows the same names everywhere. Agents can
-  delegate by id or by name.
-- `can_call` describes a graph, not only a tree: several agents may share the same reviewer.
-  Cycles are allowed and are bounded by `limits.max_depth`.
-- `context_window` maps to Claude Code's auto-compact window, which controls how much context an
-  agent keeps before it summarises.
-- Skills are folders with a `SKILL.md` and are shipped next to the project file, so a shared
-  project carries its skills along. Each agent gets only its own skills.
+- `defaults` is merged into every agent, and an agent's own value wins.
+- Agents also load your normal Claude Code setup: user-level settings, skills, plugins, MCP
+  servers, and any `CLAUDE.md` in the workdir or its parent folders. Hadley adds each agent's own
+  skills on top.
+- `hadley run` refuses to start while `goal` is still the placeholder text from `hadley init`.
+
+</details>
+
+---
 
 ## How it works
 
-```
-             hadley run / service
+```text
+          hadley run  /  hadley service
                     │
-                ┌───▼────┐   SQLite: runs, jobs, events
-                │ engine │◄──────────────────────────────┐
-                └───┬────┘                               │
-     spawns `claude -p` per job (headless, stream-json)  │
-                    │                                    │
-   mother ──delegate(agent, task)──► hadley MCP server ──┘  records a child job,
-     ▲                                                      waits for the engine to
-     └──────────── child's report ◄─────────────────────    finish it, returns the report
+              ┌─────▼─────┐        SQLite: runs, jobs, events
+              │  engine   │◄───────────────────────────────────┐
+              └─────┬─────┘                                    │
+   starts the official `claude` CLI for each job (headless)    │
+                    │                                          │
+   Mother ── delegate(agent, task) ──► Hadley MCP tool ────────┘
+     ▲                                  records a child job, waits
+     └────────── the child's report ◄── for it, returns its report
 ```
 
-- Every agent invocation is a **job**. The engine runs each job with its provider, which for
-  Claude Code means the official `claude` CLI in headless mode with the agent's model, effort,
-  system prompt, skills and permissions.
-- Agents that may delegate get one extra tool, `delegate(agent, task)`, served by Hadley over
-  MCP. It checks `can_call` and the limits, records a child job and returns that agent's final
-  report. The child sees only the task text, so callers are told to make tasks self-contained.
-- On a usage limit, Claude Code reports when the window resets. Hadley marks the run paused
-  until then, stops its processes and later resumes each agent with `--resume`, in the same
-  conversation. A reboot or a crash is handled the same way: on start, the engine finds jobs
-  whose process is gone and resumes them, passing along any child results they missed.
+1. **Each job is a Claude Code session.** Hadley starts the unmodified `claude` CLI with the
+   agent's model, effort, system prompt, skills and permissions, and reads its output stream.
+2. **Delegation is a tool.** Agents with a `can_call` list get one extra tool, `delegate`. It
+   checks the rules, creates a child job and returns that agent's final report. The child sees
+   only the task text, so agents are told to write self-contained tasks.
+3. **Everything is saved.** Runs, jobs, session ids and a log of events live in a local SQLite
+   database. Each agent's conversation is saved by Claude Code itself.
+4. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
+   report.
+
+### What happens when…
+
+| Situation | What Hadley does |
+|---|---|
+| **You hit your usage limit** | Claude Code reports when the window reopens. The run pauses until then, and each agent resumes **in the same conversation**. |
+| **The machine restarts or crashes** | With the service installed, the run continues after the restart. Without it, `hadley status` flags the run and `hadley resume` continues it. |
+| **An agent was mid-step** | That one step is lost; finished work and files are kept. The agent is told it was interrupted and checks the workdir. |
+| **A restart hit while a parent waited on a child** | The child continues first. Then the parent is resumed and given the child's report, so the delegation is not repeated. |
+| **An agent fails** | It is retried (`limits.retries`) in the same session. After that the job fails, and the parent receives the error and decides what to do. |
+| **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
+
+---
 
 ## Accounts, terms and safety
 
-Hadley is a local tool that you run on your own machine with your own account.
+Hadley is a local tool. You run it on your own machine, with your own account.
 
-- **Hadley never touches your credentials.** It runs the unmodified `claude` binary, which signs
-  in through Anthropic's own flow (your Claude subscription or your `ANTHROPIC_API_KEY`).
-  Hadley does not read, store or forward tokens, and there is no hosted version.
-- **You are bound by your provider's terms.** Anthropic's
-  [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
-  page says subscription usage limits "assume ordinary, individual usage". For heavy or
-  continuous automation, use an API key (Console billing) instead of a subscription. Do not
-  share accounts or run Hadley for other people on your subscription.
-- **Hadley respects usage limits.** When a limit is hit it waits for the window to reset. It
-  never tries to work around a limit.
-- **Agents act as your user.** Unattended agents cannot answer permission prompts, so the starter
-  file uses `permission_mode: bypassPermissions`. That lets agents run any command your user can.
-  Run Hadley in a VM, container or dedicated user account, or narrow permissions with
+- **It never touches your credentials.** Hadley runs the unmodified `claude` binary, which signs
+  in through Anthropic's own flow (your Claude subscription or `ANTHROPIC_API_KEY`). Hadley does
+  not read, store or forward tokens, and there is no hosted version.
+- **Your provider's terms apply.** Anthropic's
+  [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page
+  says subscription usage limits "assume ordinary, individual usage". For heavy or continuous
+  automation, use an API key instead of a subscription. Don't share accounts or run Hadley for
+  other people on your subscription.
+- **It respects usage limits.** When a limit is hit, Hadley waits for the window to reopen. It
+  never works around a limit.
+- **⚠ Agents act as your user.** Unattended agents can't answer permission prompts, so the
+  starter file uses `permission_mode: bypassPermissions`, which lets agents run any command your
+  user can. Run Hadley in a VM, a container or a dedicated user account, or narrow it down with
   `permission_mode`, `allowed_tools` and `disallowed_tools`.
 
-Hadley is an independent open-source project and is not affiliated with or endorsed by Anthropic.
+Hadley is an independent open-source project, not affiliated with or endorsed by Anthropic.
 
 ## Configuration
 
-| Variable | Default | Meaning |
+| Environment variable | Default | Meaning |
 |---|---|---|
-| `HADLEY_HOME` | `~/.local/share/hadley` (Linux), `~/Library/Application Support/hadley` (macOS) | State directory (database, logs) |
+| `HADLEY_HOME` | `~/.local/share/hadley` (Linux) · `~/Library/Application Support/hadley` (macOS) | Where state lives: database, logs, per-run files |
 | `HADLEY_CLAUDE_BIN` | `claude` | Path to the Claude Code binary |
 
 ## Development
 
 ```bash
+git clone https://github.com/OWNER/hadley && cd hadley
 uv venv && uv pip install -e '.[dev]'
-.venv/bin/pytest          # uses a fake `claude` binary; no usage is spent
+.venv/bin/pytest                  # uses a fake `claude`, so no usage is spent
 .venv/bin/ruff check src tests
 ```
 
-To add a provider, implement the `Provider` protocol in `src/hadley/providers/base.py` (a `run`
-coroutine that returns an `Outcome`: done, limit with a reset time, or error) and register it in
-`providers/__init__.py`.
+**Adding a provider** (OpenAI, Gemini, another CLI, …): implement the `Provider` protocol in
+[`src/hadley/providers/base.py`](src/hadley/providers/base.py), a `run` coroutine that returns
+an `Outcome` (`done`, `limit` with a reset time, or `error`), and register it in
+[`providers/__init__.py`](src/hadley/providers/__init__.py).
 
 ## Roadmap
 
-- Parallel delegation with one git worktree per agent
-- API-key providers (Anthropic Messages API, OpenAI, Gemini) and other CLIs (Codex, Gemini CLI)
-- Web UI on top of the same state
-- Budgets per run and per agent; approval gates for selected actions
-- Optional database backends (Postgres)
+- [ ] Agents working in parallel, each in its own git worktree
+- [ ] More providers: Anthropic API, OpenAI, Gemini; other CLIs such as Codex and Gemini CLI
+- [ ] Web UI on top of the same state
+- [ ] Budgets per run and per agent; approval gates for risky actions
+- [ ] Optional database backends (e.g. Postgres)
 
 ## License
 
-MIT
+[MIT](LICENSE)

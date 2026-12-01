@@ -47,7 +47,9 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
         return "ERROR: task is empty."
 
     child = store.create_child_job(caller, agent, task)
-    store.add_event(run.id, caller.id, "delegate", f"→ {project.label(agent)} (job {child.id})")
+    brief = " ".join(task.split())
+    brief = brief if len(brief) <= 140 else brief[:139] + "…"
+    store.add_event(run.id, caller.id, "delegate", f"→ {project.label(agent)} #{child.id}: {brief}")
 
     while True:
         await asyncio.sleep(POLL_SECONDS)

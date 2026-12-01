@@ -139,10 +139,7 @@ class ClaudeCodeProvider:
                             await say("text", block["text"].strip())
                         elif bt == "tool_use":
                             name = block.get("name", "?")
-                            if name == "mcp__hadley__delegate":
-                                inp = block.get("input") or {}
-                                await say("delegate", f"→ {inp.get('agent')}: {_short(inp.get('task', ''))}")
-                            else:
+                            if name != "mcp__hadley__delegate":  # Hadley logs delegations itself
                                 await say("tool", f"{name} {_short(block.get('input') or {})}")
                 elif t == "rate_limit_event":
                     info = evt.get("rate_limit_info") or {}
