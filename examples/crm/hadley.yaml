@@ -1,0 +1,65 @@
+# Example: a small CRM built by a team of agents.
+#   hadley validate examples/crm
+#   hadley run examples/crm
+version: 1
+name: crm
+description: A small self-hosted CRM for a freelancer.
+
+goal: |
+  Build a small CRM web app in Python (FastAPI + SQLite + server-rendered HTML).
+  Features:
+  - contacts (name, company, email, phone, notes) with search
+  - deals with a pipeline: lead -> qualified -> proposal -> won / lost
+  - activity log per contact (calls, emails, meetings)
+  - a dashboard with deal value per pipeline stage
+  Include tests, a README with run instructions, and seed data.
+
+workdir: ./workspace
+root: mother
+
+defaults:
+  provider: claude-code
+  # Unattended agents cannot answer permission prompts. bypassPermissions lets
+  # them run any command as your user: use a VM/container you trust.
+  permission_mode: bypassPermissions
+
+limits:
+  max_depth: 3
+  max_jobs: 60
+  retries: 2
+  on_usage_limit: pause
+
+agents:
+  mother:
+    purpose: Own the goal. Plan, split into tasks, delegate, verify, and write the final report.
+    instructions: |
+      Start by asking the architect for a short design. Then implement it feature by
+      feature: coder builds, tester verifies, reviewer approves. Do not write
+      application code yourself. Keep a running PLAN.md in the workdir.
+    model: opus
+    effort: high
+    can_call: [architect, coder, tester, reviewer]
+
+  architect:
+    purpose: Produce a concise technical design (structure, data model, endpoints) in DESIGN.md.
+    model: opus
+    effort: high
+
+  coder:
+    purpose: Implement one scoped feature following DESIGN.md, with tests for it.
+    model: sonnet
+    effort: medium
+    skills:
+      - path: ./skills/python-style
+        purpose: House style for Python code in this project.
+    can_call: [tester]
+
+  tester:
+    purpose: Run the test suite and exercise the app; report failures with exact commands and output.
+    model: sonnet
+    effort: medium
+
+  reviewer:
+    purpose: Review the latest changes for bugs, security issues and design drift; approve or list fixes.
+    model: opus
+    effort: high

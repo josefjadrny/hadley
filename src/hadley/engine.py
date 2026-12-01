@@ -1,0 +1,350 @@
+"""The engine: picks up jobs from the store and runs them through providers.
+
+Everything the engine knows is in the database, so it can be stopped at any
+moment (reboot, Ctrl-C, `hadley pause`, a usage limit) and pick up where it left
+off. A job whose process is gone is resumed in the same Claude session.
+
+v1 runs delegation sequentially: within a run, at most one job is actively
+working; its ancestors are `waiting` on their delegate calls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import os
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+
+from . import paths, prompts
+from .config import Project, Skill, parse_project
+from .providers import AgentSpec, Outcome, get_provider
+from .store import JOB_FINAL, Job, Run, Store
+
+Echo = Callable[[Run, Job | None, str, str], None]
+
+
+class EngineLocked(RuntimeError):
+    pass
+
+
+def acquire_engine_lock():
+    """Only one engine may run per HADLEY_HOME. Returns an open file holding the lock."""
+    fh = open(paths.engine_lock_path(), "a+")  # noqa: SIM115 - held open for the engine's lifetime
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        raise EngineLocked("another Hadley engine (daemon or `hadley run`) is already running") from None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+def engine_running() -> bool:
+    try:
+        fh = acquire_engine_lock()
+    except EngineLocked:
+        return True
+    fh.close()
+    return False
+
+
+def build_plugin_dir(run_id: int, agent_name: str, skills: list[Path]) -> Path | None:
+    """Expose an agent's skill folders to Claude Code as a session-only plugin."""
+    if not skills:
+        return None
+    root = paths.run_dir(run_id) / "plugins" / agent_name
+    (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (root / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": f"hadley-{agent_name}",
+                "version": "0.0.0",
+                "description": f"Skills for the Hadley agent '{agent_name}'",
+            },
+            indent=2,
+        )
+    )
+    skills_dir = root / "skills"
+    skills_dir.mkdir(exist_ok=True)
+    for link in skills_dir.iterdir():
+        if link.is_symlink():
+            link.unlink()
+    for src in skills:
+        target = skills_dir / src.name
+        if not target.exists():
+            target.symlink_to(src, target_is_directory=True)
+    return root
+
+
+class Engine:
+    def __init__(
+        self,
+        store: Store | None = None,
+        *,
+        only_run: int | None = None,
+        stop_when_idle: bool = False,
+        echo: Echo | None = None,
+        poll: float = 1.0,
+        limit_grace: float = 60.0,
+        retry_backoff: float = 10.0,
+    ):
+        self.store = store or Store()
+        self.only_run = only_run
+        self.stop_when_idle = stop_when_idle
+        self.echo = echo
+        self.poll = poll
+        self.limit_grace = limit_grace  # seconds to wait past a reported reset time
+        self.retry_backoff = retry_backoff
+        self.tasks: dict[int, asyncio.Task] = {}
+        self.task_run: dict[int, int] = {}
+        self._stopping = False
+
+    # ---- main loop -------------------------------------------------------
+
+    async def serve(self) -> None:
+        try:
+            while not self._stopping:
+                runs = self._runs()
+                for run in runs:
+                    self._tick(run)
+                self._reap_inactive()
+                if self.stop_when_idle and not runs and not self.tasks:
+                    break
+                if self.only_run is not None and self.stop_when_idle:
+                    r = self.store.get_run(self.only_run)
+                    if r and r.status == "paused" and not self.tasks and r.paused_until is None:
+                        self._log(r, None, "info", self._pause_text(r))
+                        break  # manual pause: return control to the user
+                await asyncio.sleep(self.poll)
+        finally:
+            await self.shutdown()
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    async def shutdown(self) -> None:
+        tasks = list(self.tasks.values())
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _runs(self) -> list[Run]:
+        if self.only_run is not None:
+            r = self.store.get_run(self.only_run)
+            return [r] if r and r.status in ("queued", "running", "paused") else []
+        return self.store.list_runs(active_only=True, limit=1000)
+
+    def _reap_inactive(self) -> None:
+        """Stop processes of runs that were paused or cancelled from outside."""
+        for job_id, task in list(self.tasks.items()):
+            run = self.store.get_run(self.task_run[job_id])
+            if run is None or run.status not in ("queued", "running"):
+                task.cancel()
+
+    # ---- per-run scheduling ---------------------------------------------
+
+    def _tick(self, run: Run) -> None:
+        now = time.time()
+        if run.status == "paused":
+            if run.paused_until is not None and now >= run.paused_until:
+                self.store.update_run(run.id, status="running", paused_until=None, pause_reason=None)
+                self._log(run, None, "info", "usage window reopened, resuming")
+            return
+        if run.status == "queued":
+            self.store.update_run(run.id, status="running")
+
+        jobs = self.store.jobs_for_run(run.id)
+        root = jobs[0]
+        if root.status in JOB_FINAL:
+            if not self.tasks_for(run.id):
+                self._finish_run(run, root)
+            return
+
+        for j in jobs:
+            if j.status in ("running", "waiting") and j.id not in self.tasks:
+                self._recover_orphan(run, j)
+
+        jobs = self.store.jobs_for_run(run.id)
+        if any(j.status == "running" for j in jobs):
+            return  # sequential: someone is already working
+        queued = [j for j in jobs if j.status == "queued"]
+        if queued:
+            self._start(run, queued[0])
+
+    def tasks_for(self, run_id: int) -> list[int]:
+        return [j for j, r in self.task_run.items() if r == run_id]
+
+    def _recover_orphan(self, run: Run, job: Job) -> None:
+        """A job is marked active but no process exists (restart, pause, crash)."""
+        kids = self.store.children(job.id)
+        if any(k.status not in JOB_FINAL for k in kids):
+            if job.status != "waiting":
+                self.store.update_job(job.id, status="waiting")
+            return  # still waiting on a child; resume once it finishes
+        undelivered = [k for k in kids if not k.delivered]
+        if undelivered:
+            note = "\n\n---\n\n".join(
+                prompts.resume_after_child(k.agent, k.status, k.result, k.error) for k in undelivered
+            )
+            for k in undelivered:
+                self.store.update_job(k.id, delivered=1)
+        else:
+            note = prompts.RESUME_AFTER_INTERRUPT
+        if job.session_id:
+            self.store.update_job(job.id, status="queued", resume_note=note)
+        else:
+            self.store.update_job(job.id, status="queued", resume_note=None)  # never started: fresh
+
+    def _finish_run(self, run: Run, root: Job) -> None:
+        status = "done" if root.status == "done" else "failed"
+        self.store.update_run(run.id, status=status, result=root.result, error=root.error)
+        self._log(run, None, "info", f"run {status}")
+
+    @staticmethod
+    def _pause_text(run: Run) -> str:
+        if run.paused_until:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(run.paused_until))
+            return f"paused ({run.pause_reason or 'paused'}) until {when}"
+        return "paused (resume with `hadley resume`)"
+
+    # ---- running one job -------------------------------------------------
+
+    def _start(self, run: Run, job: Job) -> None:
+        task = asyncio.create_task(self._run_job(run, job))
+        self.tasks[job.id] = task
+        self.task_run[job.id] = run.id
+
+        def _done(_t: asyncio.Task, job_id: int = job.id) -> None:
+            self.tasks.pop(job_id, None)
+            self.task_run.pop(job_id, None)
+
+        task.add_done_callback(_done)
+
+    def _spec(self, run: Run, project: Project, job: Job) -> AgentSpec:
+        agent = project.agents[job.agent]
+        base = Path(run.project_path).parent
+        skill_dirs = [(base / s.path).resolve() for s in agent.skills if isinstance(s, Skill)]
+        delegate = None
+        if agent.can_call:
+            delegate = {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": ["-m", "hadley", "mcp-serve", "--job", str(job.id)],
+                "env": {"HADLEY_HOME": str(paths.home())},
+            }
+        return AgentSpec(
+            name=job.agent,
+            agent=agent,
+            system_prompt=prompts.system_prompt(project, job.agent),
+            workdir=Path(run.workdir),
+            skill_dirs=skill_dirs,
+            plugin_dir=build_plugin_dir(run.id, job.agent, skill_dirs),
+            delegate_mcp=delegate,
+            env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)},
+        )
+
+    async def _run_job(self, run: Run, job: Job) -> None:
+        project = parse_project(run.config)
+        try:
+            spec = self._spec(run, project, job)
+            provider = get_provider(spec.agent.provider)
+        except Exception as e:  # bad config should fail the job, not the engine
+            self.store.update_job(job.id, status="failed", error=str(e), finished_at=time.time())
+            self._log(run, job, "error", str(e))
+            return
+
+        if job.session_id:
+            resume, session_id = True, job.session_id
+            prompt = job.resume_note or prompts.RESUME_AFTER_INTERRUPT
+        else:
+            resume, session_id, prompt = False, str(uuid.uuid4()), job.task
+
+        self.store.update_job(
+            job.id,
+            status="running",
+            started_at=job.started_at or time.time(),
+            attempts=job.attempts + 1,
+            resume_note=None,
+        )
+        self._log(run, job, "start", ("resuming " if resume else "starting ") + job.agent)
+
+        seen_session = False
+
+        def emit(kind: str, text: str) -> None:
+            nonlocal seen_session
+            if not seen_session:
+                # the session exists once the CLI produced output; from now on we resume it
+                self.store.update_job(job.id, session_id=session_id)
+                seen_session = True
+            if kind != "session":
+                self._log(run, job, kind, text)
+
+        try:
+            outcome = await provider.run(spec, prompt, session_id=session_id, resume=resume, emit=emit)
+        except asyncio.CancelledError:
+            raise  # paused/cancelled/shutdown: state stays as is, recovery handles it
+        except Exception as e:
+            outcome = Outcome("error", session_id=session_id if seen_session else None, error=repr(e))
+
+        await self._handle_outcome(run, project, job, outcome, seen_session)
+
+    async def _handle_outcome(self, run: Run, project: Project, job: Job, out: Outcome, seen_session: bool) -> None:
+        job = self.store.get_job(job.id)
+        cost = job.cost_usd + out.cost_usd
+        sid = out.session_id if seen_session else None
+        now = time.time()
+
+        if out.kind == "done":
+            self.store.update_job(
+                job.id,
+                status="done",
+                result=out.result,
+                error=None,
+                cost_usd=cost,
+                finished_at=now,
+                session_id=sid or job.session_id,
+            )
+            self._log(run, job, "done", f"{job.agent} finished")
+            return
+
+        if out.kind == "limit" and project.limits.on_usage_limit == "pause":
+            until = (out.reset_at + self.limit_grace) if out.reset_at else now + project.limits.limit_retry_minutes * 60
+            self.store.update_job(
+                job.id,
+                status="queued",
+                cost_usd=cost,
+                resume_note=prompts.RESUME_AFTER_INTERRUPT if sid else None,
+                session_id=sid,
+                attempts=max(0, job.attempts - 1),
+            )
+            self.store.update_run(run.id, status="paused", paused_until=until, pause_reason="usage limit")
+            self._log(run, job, "limit", self._pause_text(self.store.get_run(run.id)))
+            return
+
+        # error (or limit with on_usage_limit: fail)
+        if out.kind == "error" and job.attempts <= project.limits.retries:
+            self._log(run, job, "error", f"{out.error} (retrying, attempt {job.attempts + 1})")
+            await asyncio.sleep(min(60.0, self.retry_backoff * job.attempts))
+            note = prompts.RETRY_AFTER_ERROR.format(error=out.error) if sid else None
+            self.store.update_job(job.id, status="queued", cost_usd=cost, resume_note=note, session_id=sid)
+            return
+        self.store.update_job(
+            job.id, status="failed", error=out.error, cost_usd=cost, finished_at=now, session_id=sid or job.session_id
+        )
+        self._log(run, job, "error", f"{job.agent} failed: {out.error}")
+
+    # ---- logging ---------------------------------------------------------
+
+    def _log(self, run: Run, job: Job | None, kind: str, text: str) -> None:
+        self.store.add_event(run.id, job.id if job else None, kind, text)
+        if self.echo:
+            self.echo(run, job, kind, text)

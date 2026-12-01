@@ -1,0 +1,210 @@
+"""Claude Code provider: runs the official `claude` CLI in headless mode.
+
+Hadley never sees or stores credentials. It starts the unmodified `claude`
+binary, which signs in through Anthropic's own flow (your subscription or your
+ANTHROPIC_API_KEY), and reads its stream-json output.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import os
+import re
+import shutil
+import signal
+import time
+
+from .base import AgentSpec, EventSink, Outcome
+
+# Delegated work can take hours (and may wait out a usage window), so the
+# delegate tool call must not time out on the Claude Code side.
+MCP_TOOL_TIMEOUT_MS = str(30 * 24 * 3600 * 1000)
+
+_LIMIT_RE = re.compile(
+    r"(usage limit|rate limit|hit your limit|limit reached|out of (extra )?usage|resets? at|resets \d)",
+    re.IGNORECASE,
+)
+_EPOCH_RE = re.compile(r"\|(\d{10})\b")
+_AUTH_RE = re.compile(r"(not logged in|please run /login|invalid api key|authentication)", re.IGNORECASE)
+
+
+def _short(value, n: int = 160) -> str:
+    s = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+class ClaudeCodeProvider:
+    name = "claude-code"
+
+    def __init__(self, binary: str | None = None):
+        self.binary = binary or os.environ.get("HADLEY_CLAUDE_BIN") or "claude"
+
+    def check(self) -> tuple[bool, str]:
+        path = shutil.which(self.binary)
+        if not path:
+            return False, (
+                f"`{self.binary}` not found. Install Claude Code "
+                "(https://code.claude.com) and sign in by running `claude` once."
+            )
+        return True, f"claude CLI at {path}"
+
+    def build_command(self, spec: AgentSpec, *, session_id: str | None, resume: bool) -> list[str]:
+        a = spec.agent
+        cmd = [self.binary, "-p", "--output-format", "stream-json", "--verbose"]
+        if session_id:
+            cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
+        if a.model:
+            cmd += ["--model", a.model]
+        if a.effort:
+            cmd += ["--effort", a.effort]
+        if a.context_window is not None:
+            cmd += ["--autocompact", str(a.context_window)]
+        if a.permission_mode:
+            cmd += ["--permission-mode", a.permission_mode]
+        if spec.system_prompt:
+            cmd += ["--append-system-prompt", spec.system_prompt]
+        allowed = list(a.allowed_tools)
+        if spec.delegate_mcp:
+            cmd += ["--mcp-config", json.dumps({"mcpServers": {"hadley": spec.delegate_mcp}})]
+            allowed.append("mcp__hadley__delegate")
+        if allowed:
+            cmd += ["--allowedTools", ",".join(allowed)]
+        if a.disallowed_tools:
+            cmd += ["--disallowedTools", ",".join(a.disallowed_tools)]
+        if spec.plugin_dir:
+            cmd += ["--plugin-dir", str(spec.plugin_dir)]
+        return cmd
+
+    async def run(
+        self, spec: AgentSpec, prompt: str, *, session_id: str | None, resume: bool, emit: EventSink
+    ) -> Outcome:
+        async def say(kind: str, text: str) -> None:
+            r = emit(kind, text)
+            if inspect.isawaitable(r):
+                await r
+
+        cmd = self.build_command(spec, session_id=session_id, resume=resume)
+        env = {**os.environ, **spec.env, "MCP_TOOL_TIMEOUT": MCP_TOOL_TIMEOUT_MS}
+        spec.workdir.mkdir(parents=True, exist_ok=True)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(spec.workdir),
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=16 * 1024 * 1024,
+            start_new_session=True,  # own process group, so we can stop its children too
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        proc.stdin.write(prompt.encode())
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        stderr_chunks: list[bytes] = []
+
+        async def read_stderr() -> None:
+            while chunk := await proc.stderr.read(4096):
+                stderr_chunks.append(chunk)
+                del stderr_chunks[:-64]
+
+        stderr_task = asyncio.create_task(read_stderr())
+        sid = session_id
+        result_evt: dict | None = None
+        rejected_reset: float | None = None
+        limit_seen = False
+
+        try:
+            async for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    await say("raw", _short(line, 400))
+                    continue
+                t = evt.get("type")
+                sid = evt.get("session_id") or sid
+                if t == "system" and evt.get("subtype") == "init":
+                    await say("session", sid or "")
+                elif t == "assistant":
+                    for block in (evt.get("message") or {}).get("content") or []:
+                        bt = block.get("type")
+                        if bt == "text" and block.get("text", "").strip():
+                            await say("text", block["text"].strip())
+                        elif bt == "tool_use":
+                            name = block.get("name", "?")
+                            if name == "mcp__hadley__delegate":
+                                inp = block.get("input") or {}
+                                await say("delegate", f"→ {inp.get('agent')}: {_short(inp.get('task', ''))}")
+                            else:
+                                await say("tool", f"{name} {_short(block.get('input') or {})}")
+                elif t == "rate_limit_event":
+                    info = evt.get("rate_limit_info") or {}
+                    if info.get("status") == "rejected":
+                        limit_seen = True
+                        if info.get("resetsAt"):
+                            rejected_reset = float(info["resetsAt"])
+                        await say("limit", f"usage limit reached ({info.get('rateLimitType') or 'window'})")
+                elif t == "result":
+                    result_evt = evt
+        except asyncio.CancelledError:
+            await self._stop(proc)
+            stderr_task.cancel()
+            raise
+
+        await proc.wait()
+        await stderr_task
+        stderr = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+        return self._outcome(result_evt, sid, proc.returncode, stderr, limit_seen, rejected_reset)
+
+    @staticmethod
+    def _outcome(
+        result_evt: dict | None,
+        sid: str | None,
+        code: int | None,
+        stderr: str,
+        limit_seen: bool,
+        rejected_reset: float | None,
+    ) -> Outcome:
+        cost = float((result_evt or {}).get("total_cost_usd") or 0.0)
+        text = (result_evt or {}).get("result") or ""
+        is_error = bool((result_evt or {}).get("is_error")) or result_evt is None or code not in (0, None)
+        if result_evt and not is_error and result_evt.get("subtype", "success") == "success":
+            return Outcome("done", session_id=sid, result=text, cost_usd=cost)
+
+        blob = f"{text}\n{stderr}"
+        if limit_seen or _LIMIT_RE.search(blob):
+            reset = rejected_reset
+            if reset is None and (m := _EPOCH_RE.search(blob)):
+                reset = float(m.group(1))
+            return Outcome("limit", session_id=sid, error=_short(blob.strip(), 400), reset_at=reset, cost_usd=cost)
+        if _AUTH_RE.search(blob):
+            msg = "Claude Code is not signed in. Run `claude` once and log in, then resume."
+            return Outcome("error", session_id=sid, error=msg, cost_usd=cost)
+        detail = text or stderr or f"claude exited with code {code}"
+        sub = (result_evt or {}).get("subtype")
+        if sub and sub != "success":
+            detail = f"{sub}: {detail}"
+        return Outcome("error", session_id=sid, error=_short(detail, 600), cost_usd=cost)
+
+    @staticmethod
+    async def _stop(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        deadline = time.time() + 10
+        while proc.returncode is None and time.time() < deadline:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), 0.5)
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)

@@ -1,0 +1,245 @@
+"""SQLite-backed state: runs, jobs (agent invocations) and their event log.
+
+Several processes share the database: the engine, the CLI, the TUI and one MCP
+server per delegating agent. WAL mode plus a busy timeout keeps that safe.
+The Store interface is small on purpose so another backend (e.g. Postgres) can
+replace it later.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import paths
+
+RUN_ACTIVE = ("queued", "running", "paused")
+RUN_FINAL = ("done", "failed", "cancelled")
+JOB_ACTIVE = ("queued", "running", "waiting")
+JOB_FINAL = ("done", "failed", "cancelled")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    project_path  TEXT NOT NULL,
+    config_json   TEXT NOT NULL,
+    goal          TEXT NOT NULL,
+    workdir       TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    paused_until  REAL,
+    pause_reason  TEXT,
+    result        TEXT,
+    error         TEXT,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id       INTEGER NOT NULL REFERENCES runs(id),
+    parent_id    INTEGER REFERENCES jobs(id),
+    agent        TEXT NOT NULL,
+    task         TEXT NOT NULL,
+    depth        INTEGER NOT NULL,
+    status       TEXT NOT NULL,
+    session_id   TEXT,
+    resume_note  TEXT,
+    result       TEXT,
+    error        TEXT,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    cost_usd     REAL NOT NULL DEFAULT 0,
+    delivered    INTEGER NOT NULL DEFAULT 0,
+    created_at   REAL NOT NULL,
+    started_at   REAL,
+    finished_at  REAL
+);
+CREATE INDEX IF NOT EXISTS jobs_run ON jobs(run_id, status);
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id  INTEGER NOT NULL,
+    job_id  INTEGER,
+    ts      REAL NOT NULL,
+    kind    TEXT NOT NULL,
+    text    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
+"""
+
+
+@dataclass
+class Run:
+    id: int
+    name: str
+    project_path: str
+    config_json: str
+    goal: str
+    workdir: str
+    status: str
+    paused_until: float | None
+    pause_reason: str | None
+    result: str | None
+    error: str | None
+    created_at: float
+    updated_at: float
+
+    @property
+    def config(self) -> dict:
+        return json.loads(self.config_json)
+
+
+@dataclass
+class Job:
+    id: int
+    run_id: int
+    parent_id: int | None
+    agent: str
+    task: str
+    depth: int
+    status: str
+    session_id: str | None
+    resume_note: str | None
+    result: str | None
+    error: str | None
+    attempts: int
+    cost_usd: float
+    delivered: int
+    created_at: float
+    started_at: float | None
+    finished_at: float | None
+
+
+@dataclass
+class Event:
+    id: int
+    run_id: int
+    job_id: int | None
+    ts: float
+    kind: str
+    text: str
+
+
+class Store:
+    def __init__(self, path: Path | str | None = None):
+        self.path = str(path or paths.db_path())
+        self._conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # ---- runs ------------------------------------------------------------
+
+    def create_run(
+        self, *, name: str, project_path: str, config: dict, goal: str, workdir: str, root_agent: str
+    ) -> tuple[Run, Job]:
+        now = time.time()
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT INTO runs(name, project_path, config_json, goal, workdir, status,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (name, project_path, json.dumps(config), goal, workdir, "queued", now, now),
+            )
+            run_id = cur.lastrowid
+            cur = c.execute(
+                "INSERT INTO jobs(run_id, parent_id, agent, task, depth, status, created_at) VALUES (?,?,?,?,?,?,?)",
+                (run_id, None, root_agent, goal, 0, "queued", now),
+            )
+            job_id = cur.lastrowid
+        return self.get_run(run_id), self.get_job(job_id)
+
+    def get_run(self, run_id: int) -> Run | None:
+        row = self._conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        return Run(**dict(row)) if row else None
+
+    def list_runs(self, *, active_only: bool = False, limit: int = 50) -> list[Run]:
+        q = "SELECT * FROM runs"
+        args: tuple[Any, ...] = ()
+        if active_only:
+            q += f" WHERE status IN ({','.join('?' * len(RUN_ACTIVE))})"
+            args = RUN_ACTIVE
+        q += " ORDER BY id DESC LIMIT ?"
+        return [Run(**dict(r)) for r in self._conn.execute(q, args + (limit,))]
+
+    def update_run(self, run_id: int, **fields: Any) -> None:
+        fields["updated_at"] = time.time()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._conn.execute(f"UPDATE runs SET {cols} WHERE id=?", (*fields.values(), run_id))
+
+    # ---- jobs ------------------------------------------------------------
+
+    def get_job(self, job_id: int) -> Job | None:
+        row = self._conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return Job(**dict(row)) if row else None
+
+    def jobs_for_run(self, run_id: int) -> list[Job]:
+        rows = self._conn.execute("SELECT * FROM jobs WHERE run_id=? ORDER BY id", (run_id,))
+        return [Job(**dict(r)) for r in rows]
+
+    def count_jobs(self, run_id: int) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+
+    def create_child_job(self, parent: Job, agent: str, task: str) -> Job:
+        now = time.time()
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT INTO jobs(run_id, parent_id, agent, task, depth, status, created_at) VALUES (?,?,?,?,?,?,?)",
+                (parent.run_id, parent.id, agent, task, parent.depth + 1, "queued", now),
+            )
+            c.execute("UPDATE jobs SET status='waiting' WHERE id=?", (parent.id,))
+            job_id = cur.lastrowid
+        return self.get_job(job_id)
+
+    def update_job(self, job_id: int, **fields: Any) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._conn.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*fields.values(), job_id))
+
+    def children(self, job_id: int) -> list[Job]:
+        rows = self._conn.execute("SELECT * FROM jobs WHERE parent_id=? ORDER BY id", (job_id,))
+        return [Job(**dict(r)) for r in rows]
+
+    def pending_children(self, job_id: int) -> list[Job]:
+        """Children whose result has not reached the parent yet."""
+        return [c for c in self.children(job_id) if not c.delivered]
+
+    # ---- events ----------------------------------------------------------
+
+    def add_event(self, run_id: int, job_id: int | None, kind: str, text: str) -> None:
+        self._conn.execute(
+            "INSERT INTO events(run_id, job_id, ts, kind, text) VALUES (?,?,?,?,?)",
+            (run_id, job_id, time.time(), kind, text),
+        )
+
+    def events(self, run_id: int, *, after_id: int = 0, job_id: int | None = None, limit: int = 500) -> list[Event]:
+        q = "SELECT * FROM events WHERE run_id=? AND id>?"
+        args: list[Any] = [run_id, after_id]
+        if job_id is not None:
+            q += " AND job_id=?"
+            args.append(job_id)
+        q += " ORDER BY id LIMIT ?"
+        args.append(limit)
+        return [Event(**dict(r)) for r in self._conn.execute(q, args)]
+
+    def tail_events(self, run_id: int, n: int = 100) -> list[Event]:
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE run_id=? ORDER BY id DESC LIMIT ?", (run_id, n)
+        ).fetchall()
+        return [Event(**dict(r)) for r in reversed(rows)]

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+# Hadley per-project state (runtime artifacts, generated plugin dirs)
+.hadley/
+workspace/

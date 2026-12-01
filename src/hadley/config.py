@@ -1,0 +1,271 @@
+"""The project file (hadley.yaml): schema, loading and validation.
+
+The project file is the portable definition of an agent tree. Send it (plus any
+skill folders it references) to someone else and they get the exact same tree.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SCHEMA_VERSION = 1
+DEFAULT_FILENAME = "hadley.yaml"
+
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+PermissionMode = Literal["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Skill(_Strict):
+    """A skill folder (containing SKILL.md) made available to an agent."""
+
+    path: str
+    purpose: str | None = None
+
+
+class Agent(_Strict):
+    purpose: str = Field(description="What this agent is for. Shown to the agent and to its callers.")
+    instructions: str | None = Field(
+        default=None, description="Extra instructions appended to the agent's system prompt."
+    )
+    provider: str = "claude-code"
+    model: str | None = Field(default=None, description="Model alias or full id, e.g. opus, sonnet.")
+    effort: Effort | None = None
+    context_window: Literal["auto"] | int | None = Field(
+        default=None,
+        description="Auto-compact window: 'auto' or a token count (>= 100000).",
+    )
+    skills: list[str | Skill] = Field(default_factory=list)
+    can_call: list[str] = Field(default_factory=list, description="Agents this agent may delegate to.")
+    permission_mode: PermissionMode | None = None
+    allowed_tools: list[str] = Field(default_factory=list)
+    disallowed_tools: list[str] = Field(default_factory=list)
+
+    @field_validator("context_window")
+    @classmethod
+    def _check_window(cls, v):
+        if isinstance(v, int) and v < 100_000:
+            raise ValueError("context_window must be 'auto' or at least 100000 tokens")
+        return v
+
+    @field_validator("skills")
+    @classmethod
+    def _normalize_skills(cls, v):
+        return [Skill(path=s) if isinstance(s, str) else s for s in v]
+
+
+class Limits(_Strict):
+    max_depth: int = Field(default=4, ge=1, description="Max delegation depth below the root.")
+    max_jobs: int = Field(default=100, ge=1, description="Max agent invocations per run.")
+    retries: int = Field(default=2, ge=0, description="Retries for a failed agent invocation.")
+    on_usage_limit: Literal["pause", "fail"] = "pause"
+    limit_retry_minutes: int = Field(default=15, ge=1, description="Wait time when a limit hit carries no reset time.")
+
+
+class Project(_Strict):
+    version: int = SCHEMA_VERSION
+    name: str
+    description: str | None = None
+    goal: str | None = Field(default=None, description="Default main prompt for the root agent.")
+    workdir: str = Field(default="./workspace", description="Where agents work, relative to this file.")
+    root: str = Field(default="mother", description="The agent that receives the goal.")
+    defaults: dict = Field(default_factory=dict, description="Default values applied to every agent.")
+    limits: Limits = Field(default_factory=Limits)
+    agents: dict[str, Agent]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_defaults(cls, data):
+        if isinstance(data, dict) and isinstance(data.get("agents"), dict):
+            defaults = data.get("defaults") or {}
+            merged = {}
+            for name, agent in data["agents"].items():
+                agent = agent or {}
+                merged[name] = {**defaults, **agent} if isinstance(agent, dict) else agent
+            data = {**data, "agents": merged}
+        return data
+
+    @model_validator(mode="after")
+    def _check_graph(self):
+        if self.version != SCHEMA_VERSION:
+            raise ValueError(f"unsupported project version {self.version} (expected {SCHEMA_VERSION})")
+        if self.root not in self.agents:
+            raise ValueError(f"root agent '{self.root}' is not defined under agents")
+        for name, agent in self.agents.items():
+            if not name.replace("-", "").replace("_", "").isalnum():
+                raise ValueError(f"agent name '{name}' may only contain letters, digits, - and _")
+            for callee in agent.can_call:
+                if callee not in self.agents:
+                    raise ValueError(f"agent '{name}' can_call unknown agent '{callee}'")
+                if callee == name:
+                    raise ValueError(f"agent '{name}' cannot call itself")
+        return self
+
+    # ---- helpers -------------------------------------------------------
+
+    def reachable(self) -> set[str]:
+        seen: set[str] = set()
+        stack = [self.root]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(self.agents[cur].can_call)
+        return seen
+
+    def warnings(self) -> list[str]:
+        out = []
+        unreachable = set(self.agents) - self.reachable()
+        for name in sorted(unreachable):
+            out.append(f"agent '{name}' is not reachable from root '{self.root}'")
+        if self._has_cycle():
+            out.append("the call graph has a cycle; limits.max_depth bounds it")
+        return out
+
+    def _has_cycle(self) -> bool:
+        state: dict[str, int] = {}
+
+        def visit(n: str) -> bool:
+            state[n] = 1
+            for c in self.agents[n].can_call:
+                if state.get(c) == 1 or (c not in state and visit(c)):
+                    return True
+            state[n] = 2
+            return False
+
+        return any(visit(n) for n in self.agents if n not in state)
+
+    def tree_lines(self) -> list[str]:
+        """ASCII rendering of the call graph starting at the root."""
+        lines: list[str] = []
+
+        def walk(name: str, prefix: str, last: bool, path: tuple[str, ...], top: bool) -> None:
+            a = self.agents[name]
+            meta = ", ".join(x for x in [a.model, a.effort] if x)
+            label = f"{name}" + (f" [{meta}]" if meta else "") + f" - {a.purpose}"
+            if top:
+                lines.append(label)
+            else:
+                lines.append(prefix + ("└── " if last else "├── ") + label)
+            if name in path:
+                return
+            kids = a.can_call
+            child_prefix = prefix if top else prefix + ("    " if last else "│   ")
+            for i, k in enumerate(kids):
+                if k in path or k == name:
+                    lines.append(child_prefix + ("└── " if i == len(kids) - 1 else "├── ") + f"{k} (cycle)")
+                    continue
+                walk(k, child_prefix, i == len(kids) - 1, path + (name,), False)
+
+        walk(self.root, "", True, (), True)
+        return lines
+
+
+class LoadedProject(BaseModel):
+    """A validated project plus where it came from."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    project: Project
+    path: Path  # the hadley.yaml file
+
+    @property
+    def base_dir(self) -> Path:
+        return self.path.parent
+
+    @property
+    def workdir(self) -> Path:
+        return (self.base_dir / self.project.workdir).resolve()
+
+    def skill_dir(self, skill: Skill) -> Path:
+        return (self.base_dir / skill.path).resolve()
+
+
+def find_project_file(path: str | Path | None) -> Path:
+    p = Path(path) if path else Path.cwd()
+    if p.is_dir():
+        p = p / DEFAULT_FILENAME
+    if not p.exists():
+        raise FileNotFoundError(f"no project file at {p} (run `hadley init` to create one)")
+    return p.resolve()
+
+
+def parse_project(data: dict) -> Project:
+    return Project.model_validate(data)
+
+
+def load_project(path: str | Path | None = None) -> LoadedProject:
+    file = find_project_file(path)
+    with file.open() as fh:
+        data = yaml.safe_load(fh) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{file}: top level must be a mapping")
+    lp = LoadedProject(project=parse_project(data), path=file)
+    for name, agent in lp.project.agents.items():
+        for skill in agent.skills:
+            d = lp.skill_dir(skill)
+            if not (d / "SKILL.md").is_file():
+                raise ValueError(f"agent '{name}': skill folder {d} has no SKILL.md")
+    return lp
+
+
+TEMPLATE = """\
+# Hadley project file. Share this file (plus any skill folders) and anyone
+# gets the exact same agent tree.
+version: 1
+name: {name}
+description: A short description of the project.
+
+# The main prompt handed to the root agent. Override with `hadley run --goal`.
+goal: |
+  Build ...
+
+workdir: ./workspace   # where agents read and write files
+root: mother           # the agent that receives the goal
+
+defaults:
+  provider: claude-code
+  # Unattended agents cannot answer permission prompts. bypassPermissions lets
+  # them run any command as your user: run Hadley in a VM/container you trust.
+  permission_mode: bypassPermissions
+
+limits:
+  max_depth: 4
+  max_jobs: 100
+  retries: 2
+  on_usage_limit: pause   # pause until the usage window resets, or: fail
+
+agents:
+  mother:
+    purpose: Plan the work, split it into tasks, delegate, check results, and report.
+    instructions: |
+      Do not write code yourself. Break the goal into small, verifiable tasks
+      and hand each one to the right agent. Review what comes back before moving on.
+    model: opus
+    effort: high
+    can_call: [coder, reviewer, tester]
+
+  coder:
+    purpose: Implement one clearly scoped task in the workdir.
+    model: sonnet
+    effort: medium
+    can_call: [tester]
+
+  reviewer:
+    purpose: Review recent changes for bugs and design problems; approve or list required fixes.
+    model: opus
+    effort: high
+
+  tester:
+    purpose: Write and run tests for a described change and report failures precisely.
+    model: sonnet
+    effort: medium
+"""
