@@ -10,7 +10,7 @@ def system_prompt(project: Project, agent_name: str) -> str:
     is_root = agent_name == project.root
     parts = [
         f"# Hadley agent: {agent_name}",
-        f"You are the '{agent_name}' agent in the Hadley project '{project.name}'.",
+        f"You are {project.alias(agent_name)}, the '{agent_name}' agent in the Hadley project '{project.name}'.",
     ]
     if project.description:
         parts.append(f"Project: {project.description.strip()}")
@@ -21,10 +21,11 @@ def system_prompt(project: Project, agent_name: str) -> str:
         lines = [f"- {s.path.rstrip('/').split('/')[-1]}" + (f": {s.purpose}" if s.purpose else "") for s in a.skills]
         parts.append("Skills you have:\n" + "\n".join(lines))
     if a.can_call:
-        team = "\n".join(f"- {n}: {project.agents[n].purpose.strip()}" for n in a.can_call)
+        team = "\n".join(f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in a.can_call)
         parts.append(
             "## Your team\n"
-            "You can hand work to these agents with the `delegate` tool (agent, task):\n"
+            "You can hand work to these agents with the `delegate` tool (agent, task). "
+            "Pass the agent's id or its name:\n"
             f"{team}\n\n"
             "How to delegate well:\n"
             "- An agent sees only the task text you send, not this conversation. Make each task "

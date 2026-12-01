@@ -8,12 +8,12 @@ model, effort, context window and skills. You give Mother the main prompt ("buil
 CRM with…") and she plans, delegates and checks the results until the goal is met.
 
 ```
-mother [opus, high] - Own the goal. Plan, delegate, verify, report.
-├── architect [opus, high] - Produce a concise technical design.
-├── coder [sonnet, medium] - Implement one scoped feature.
-│   └── tester [sonnet, medium] - Run tests, report failures.
-├── tester [sonnet, medium] - Run tests, report failures.
-└── reviewer [opus, high] - Review changes; approve or list fixes.
+Mother [opus, high] - Own the goal. Plan, delegate, verify, report.
+├── Ash (architect) [opus, high] - Produce a concise technical design.
+├── Bishop (coder) [sonnet, medium] - Implement one scoped feature.
+│   └── Call (tester) [sonnet, medium] - Run tests, report failures.
+├── Call (tester) [sonnet, medium] - Run tests, report failures.
+└── David (reviewer) [opus, high] - Review changes; approve or list fixes.
 ```
 
 - **Portable**: the whole tree lives in `hadley.yaml`. Send it to someone and they get the same tree.
@@ -103,6 +103,7 @@ limits:
 agents:
   mother:
     purpose: Plan, delegate, verify, report.      # required: shown to the agent and its callers
+    alias: Mother                                 # optional display name (see below)
     instructions: Do not write code yourself.     # optional extra system prompt
     model: opus                                   # alias or full model id
     effort: high                                  # low | medium | high | xhigh | max
@@ -127,6 +128,11 @@ A full example is in [`examples/crm`](examples/crm).
 
 Notes:
 
+- Every agent has an id (the key under `agents`) and a display name, `alias`. Without an alias,
+  the root agent is called **Mother** and the others are named, in file order, after the androids
+  of the Alien films in release order: Ash, Bishop, Call, David, Walter, Andy, Rook (then Ash-2,
+  ...). Names come from the file, so a shared project shows the same names everywhere. Agents can
+  delegate by id or by name.
 - `can_call` describes a graph, not only a tree: several agents may share the same reviewer.
   Cycles are allowed and are bounded by `limits.max_depth`.
 - `context_window` maps to Claude Code's auto-compact window, which controls how much context an

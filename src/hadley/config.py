@@ -30,8 +30,25 @@ class Skill(_Strict):
     purpose: str | None = None
 
 
+# Default display names, given in file order to agents without an alias.
+# The androids of the Alien films in release order; the root agent is Mother.
+ANDROID_NAMES = [
+    "Ash",  # Alien (1979)
+    "Bishop",  # Aliens (1986)
+    "Call",  # Alien Resurrection (1997)
+    "David",  # Prometheus (2012)
+    "Walter",  # Alien: Covenant (2017)
+    "Andy",  # Alien: Romulus (2024)
+    "Rook",  # Alien: Romulus (2024)
+]
+ROOT_ALIAS = "Mother"
+
+
 class Agent(_Strict):
     purpose: str = Field(description="What this agent is for. Shown to the agent and to its callers.")
+    alias: str | None = Field(
+        default=None, description="Display name. Default: Mother for the root, then Ash, Bishop, Call, ..."
+    )
     instructions: str | None = Field(
         default=None, description="Extra instructions appended to the agent's system prompt."
     )
@@ -106,7 +123,67 @@ class Project(_Strict):
                     raise ValueError(f"agent '{name}' can_call unknown agent '{callee}'")
                 if callee == name:
                     raise ValueError(f"agent '{name}' cannot call itself")
+        self._assign_aliases()
         return self
+
+    def _assign_aliases(self) -> None:
+        ids = {n.lower(): n for n in self.agents}
+        seen: dict[str, str] = {}
+        for name, a in self.agents.items():
+            if a.alias is not None:
+                a.alias = a.alias.strip()
+                if not a.alias:
+                    raise ValueError(f"agent '{name}': alias may not be empty")
+                key = a.alias.lower()
+                if key in seen:
+                    raise ValueError(f"alias '{a.alias}' is used by both '{seen[key]}' and '{name}'")
+                if key in ids and ids[key] != name:
+                    raise ValueError(f"agent '{name}': alias '{a.alias}' is already the id of another agent")
+                seen[key] = name
+
+        def take(candidates):
+            for c in candidates:
+                if c.lower() not in seen and (c.lower() not in ids):
+                    return c
+            return None
+
+        def pool():
+            yield from ANDROID_NAMES
+            n = 2
+            while True:
+                for base in ANDROID_NAMES:
+                    yield f"{base}-{n}"
+                n += 1
+
+        order = [self.root] + [n for n in self.agents if n != self.root]
+        for name in order:
+            a = self.agents[name]
+            if a.alias is not None:
+                continue
+            if name == self.root and ROOT_ALIAS.lower() not in seen and ids.get(ROOT_ALIAS.lower(), name) == name:
+                a.alias = ROOT_ALIAS
+            else:
+                a.alias = take(pool())
+            seen[a.alias.lower()] = name
+
+    def label(self, name: str) -> str:
+        """Human label for an agent: 'Bishop (coder)', or just 'Mother' when alias and id match."""
+        a = self.agents.get(name)
+        if a is None or not a.alias:
+            return name
+        return a.alias if a.alias.lower() == name.lower() else f"{a.alias} ({name})"
+
+    def alias(self, name: str) -> str:
+        a = self.agents.get(name)
+        return a.alias if a and a.alias else name
+
+    def resolve(self, name_or_alias: str) -> str | None:
+        """Agent id for an id or an alias (case-insensitive)."""
+        key = name_or_alias.strip().lower()
+        for name, a in self.agents.items():
+            if name.lower() == key or (a.alias and a.alias.lower() == key):
+                return name
+        return None
 
     # ---- helpers -------------------------------------------------------
 
@@ -150,7 +227,7 @@ class Project(_Strict):
         def walk(name: str, prefix: str, last: bool, path: tuple[str, ...], top: bool) -> None:
             a = self.agents[name]
             meta = ", ".join(x for x in [a.model, a.effort] if x)
-            label = f"{name}" + (f" [{meta}]" if meta else "") + f" - {a.purpose}"
+            label = self.label(name) + (f" [{meta}]" if meta else "") + f" - {a.purpose}"
             if top:
                 lines.append(label)
             else:
@@ -161,7 +238,7 @@ class Project(_Strict):
             child_prefix = prefix if top else prefix + ("    " if last else "│   ")
             for i, k in enumerate(kids):
                 if k in path or k == name:
-                    lines.append(child_prefix + ("└── " if i == len(kids) - 1 else "├── ") + f"{k} (cycle)")
+                    lines.append(child_prefix + ("└── " if i == len(kids) - 1 else "├── ") + f"{self.label(k)} (cycle)")
                     continue
                 walk(k, child_prefix, i == len(kids) - 1, path + (name,), False)
 
@@ -257,6 +334,8 @@ TEMPLATES = {
 agents:
   mother:
     purpose: Own the goal and work on it until it is done, then report the results.
+    # alias: Mother        # display name; without one, agents are named after the
+    #                      # androids of the Alien films: Ash, Bishop, Call, David, ...
     model: opus
     effort: high
     # To give Mother a team, add agents below and list them here, e.g.:

@@ -46,7 +46,7 @@ def main():
     sid = arg("--resume") or arg("--session-id")
     resumed = "--resume" in sys.argv
     sysprompt = arg("--append-system-prompt") or ""
-    m = re.search(r"You are the '([^']+)' agent", sysprompt)
+    m = re.search(r"the '([^']+)' agent", sysprompt)
     agent = m.group(1) if m else "?"
     STATE.mkdir(parents=True, exist_ok=True)
     task_file = STATE / f"{sid}.task"

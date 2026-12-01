@@ -10,9 +10,9 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, Tree
 
-from .cli import STATUS_ICONS
+from .cli import STATUS_ICONS, alias_of
 from .engine import engine_running
-from .store import Job, Store
+from .store import Job, Run, Store
 
 STATUS_STYLE = {
     "queued": "dim",
@@ -109,7 +109,7 @@ class HadleyApp(App):
         if not run:
             return
         jobs = self.store.jobs_for_run(run.id)
-        self._agents = {j.id: j.agent for j in jobs}
+        self._agents = {j.id: alias_of(run, j.agent) for j in jobs}
         pause = ""
         if run.status == "paused":
             until = time.strftime("%H:%M", time.localtime(run.paused_until)) if run.paused_until else "manual"
@@ -128,14 +128,14 @@ class HadleyApp(App):
         sig = tuple((j.id, j.status) for j in jobs)
         if sig != self._tree_sig:
             self._tree_sig = sig
-            self._render_tree(jobs)
+            self._render_tree(run, jobs)
         log = self.query_one("#log", RichLog)
         for e in self.store.events(run.id, after_id=self._last_event):
             who = self._agents.get(e.job_id, "")
             log.write(Text.assemble((f"{who:>10} ", "bold"), (f"{e.kind:<8} ", KIND_STYLE.get(e.kind, "")), e.text))
             self._last_event = e.id
 
-    def _render_tree(self, jobs: list[Job]) -> None:
+    def _render_tree(self, run: Run, jobs: list[Job]) -> None:
         tree = self.query_one("#tree", Tree)
         tree.clear()
         tree.show_root = False
@@ -143,7 +143,7 @@ class HadleyApp(App):
         for j in jobs:
             label = Text.assemble(
                 f"{STATUS_ICONS.get(j.status, '?')} ",
-                (j.agent, "bold"),
+                (alias_of(run, j.agent), "bold"),
                 f" #{j.id} ",
                 (j.status, STATUS_STYLE.get(j.status, "")),
                 ("  " + " ".join(j.task.split())[:60], "dim"),

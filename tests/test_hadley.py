@@ -76,7 +76,7 @@ def test_config_defaults_and_tree():
     assert p.agents["coder"].model == "sonnet"
     assert any("loner" in w for w in p.warnings())
     lines = p.tree_lines()
-    assert lines[0].startswith("mother")
+    assert lines[0].startswith("Mother")
     assert any("tester" in line for line in lines)
 
 
@@ -257,3 +257,57 @@ def test_init_templates_are_valid(template):
     assert p.root == "mother"
     if template == "minimal":
         assert list(p.agents) == ["mother"] and not p.agents["mother"].can_call
+
+
+# ---- aliases ------------------------------------------------------------------
+
+
+def test_default_aliases_follow_file_order():
+    p = parse_project(project_dict())
+    assert {n: a.alias for n, a in p.agents.items()} == {
+        "mother": "Mother",
+        "coder": "Ash",
+        "tester": "Bishop",
+        "loner": "Call",
+    }
+    assert p.label("mother") == "Mother" and p.label("coder") == "Ash (coder)"
+
+
+def test_explicit_alias_is_kept_and_skipped_in_pool():
+    d = project_dict()
+    d["agents"]["tester"]["alias"] = "Ash"
+    p = parse_project(d)
+    assert p.agents["tester"].alias == "Ash"
+    assert p.agents["coder"].alias == "Bishop"
+    assert p.resolve("ash") == "tester" and p.resolve("CODER") == "coder"
+
+
+def test_alias_pool_overflows_with_suffix():
+    agents = {"mother": {"purpose": "m"}} | {f"a{i}": {"purpose": "x"} for i in range(9)}
+    p = parse_project(project_dict(agents=agents))
+    aliases = [a.alias for a in p.agents.values()]
+    assert len(set(aliases)) == len(aliases)
+    assert "Ash-2" in aliases
+
+
+@pytest.mark.parametrize(
+    "agents",
+    [
+        {"mother": {"purpose": "m", "alias": "Sam"}, "b": {"purpose": "x", "alias": "sam"}},
+        {"mother": {"purpose": "m", "alias": "b"}, "b": {"purpose": "x"}},
+        {"mother": {"purpose": "m", "alias": "  "}},
+    ],
+)
+def test_bad_aliases_rejected(agents):
+    with pytest.raises(ValueError):
+        parse_project(project_dict(agents=agents))
+
+
+async def test_delegate_by_alias(env):
+    store, run = make_run(env, "DELEGATE Ash do it")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    assert [j.agent for j in store.jobs_for_run(run.id)] == ["mother", "coder"]
+    texts = [e.text for e in store.events(run.id)]
+    assert any("→ Ash (coder)" in t for t in texts)

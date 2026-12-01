@@ -193,7 +193,8 @@ class Engine:
         undelivered = [k for k in kids if not k.delivered]
         if undelivered:
             note = "\n\n---\n\n".join(
-                prompts.resume_after_child(k.agent, k.status, k.result, k.error) for k in undelivered
+                prompts.resume_after_child(parse_project(run.config).label(k.agent), k.status, k.result, k.error)
+                for k in undelivered
             )
             for k in undelivered:
                 self.store.update_job(k.id, delivered=1)
@@ -275,7 +276,7 @@ class Engine:
             attempts=job.attempts + 1,
             resume_note=None,
         )
-        self._log(run, job, "start", ("resuming " if resume else "starting ") + job.agent)
+        self._log(run, job, "start", ("resuming " if resume else "starting ") + project.label(job.agent))
 
         seen_session = False
 
@@ -313,7 +314,7 @@ class Engine:
                 finished_at=now,
                 session_id=sid or job.session_id,
             )
-            self._log(run, job, "done", f"{job.agent} finished")
+            self._log(run, job, "done", f"{project.alias(job.agent)} finished")
             return
 
         if out.kind == "limit" and project.limits.on_usage_limit == "pause":
@@ -340,7 +341,7 @@ class Engine:
         self.store.update_job(
             job.id, status="failed", error=out.error, cost_usd=cost, finished_at=now, session_id=sid or job.session_id
         )
-        self._log(run, job, "error", f"{job.agent} failed: {out.error}")
+        self._log(run, job, "error", f"{project.alias(job.agent)} failed: {out.error}")
 
     # ---- logging ---------------------------------------------------------
 

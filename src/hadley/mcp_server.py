@@ -34,9 +34,11 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
     run = store.get_run(caller.run_id)
     project = parse_project(run.config)
     me = project.agents[caller.agent]
-    if agent not in me.can_call:
-        allowed = ", ".join(me.can_call) or "none"
-        return f"ERROR: '{caller.agent}' may not delegate to '{agent}'. Allowed: {allowed}."
+    target = project.resolve(agent)
+    if target is None or target not in me.can_call:
+        allowed = ", ".join(project.label(n) for n in me.can_call) or "none"
+        return f"ERROR: {project.label(caller.agent)} may not delegate to '{agent}'. Allowed: {allowed}."
+    agent = target
     if caller.depth + 1 > project.limits.max_depth:
         return f"ERROR: max delegation depth ({project.limits.max_depth}) reached. Do this work yourself."
     if store.count_jobs(run.id) >= project.limits.max_jobs:
@@ -45,7 +47,7 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
         return "ERROR: task is empty."
 
     child = store.create_child_job(caller, agent, task)
-    store.add_event(run.id, caller.id, "delegate", f"→ {agent} (job {child.id})")
+    store.add_event(run.id, caller.id, "delegate", f"→ {project.label(agent)} (job {child.id})")
 
     while True:
         await asyncio.sleep(POLL_SECONDS)
@@ -57,7 +59,7 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
     finish_wait(store, caller.id)
     if child.status == "done":
         return child.result or "(the agent returned an empty report)"
-    return f"ERROR: agent '{agent}' {child.status}: {child.error or 'no details'}"
+    return f"ERROR: {project.label(agent)} {child.status}: {child.error or 'no details'}"
 
 
 def serve(job_id: int) -> None:
@@ -66,13 +68,16 @@ def serve(job_id: int) -> None:
     callees = []
     if job:
         project = parse_project(store.get_run(job.run_id).config)
-        callees = [f"- {n}: {project.agents[n].purpose.strip()}" for n in project.agents[job.agent].can_call]
+        callees = [
+            f"- {project.label(n)}: {project.agents[n].purpose.strip()}" for n in project.agents[job.agent].can_call
+        ]
 
     mcp = MCPServer("hadley")
 
     @mcp.tool(
         description=(
             "Hand a self-contained task to another Hadley agent and wait for its report. "
+            "`agent` is the agent's id or name. "
             "The agent sees only `task`, so include all context it needs. Agents you can call:\n" + "\n".join(callees)
         )
     )

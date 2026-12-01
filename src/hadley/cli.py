@@ -11,7 +11,7 @@ from pathlib import Path
 import typer
 
 from . import __version__, paths
-from .config import DEFAULT_FILENAME, GOAL_PLACEHOLDER, TEMPLATES, load_project
+from .config import DEFAULT_FILENAME, GOAL_PLACEHOLDER, TEMPLATES, load_project, parse_project
 from .engine import Engine, EngineLocked, acquire_engine_lock, engine_running
 from .providers import get_provider
 from .store import JOB_FINAL, Job, Run, Store
@@ -75,8 +75,23 @@ def _fmt_event(kind: str, text: str, agent: str | None) -> None:
         typer.secho(f"{' ' * 20}{line}", fg=color)
 
 
+_ALIAS_CACHE: dict[int, dict[str, str]] = {}
+
+
+def alias_of(run: Run, agent: str) -> str:
+    """Display name of an agent in a run (from the run's snapshot of the project file)."""
+    if run.id not in _ALIAS_CACHE:
+        p = parse_project(run.config)
+        _ALIAS_CACHE[run.id] = {n: p.alias(n) for n in p.agents}
+    return _ALIAS_CACHE[run.id].get(agent, agent)
+
+
+def _job_names(store: Store, run: Run) -> dict[int, str]:
+    return {j.id: alias_of(run, j.agent) for j in store.jobs_for_run(run.id)}
+
+
 def _echo(run: Run, job: Job | None, kind: str, text: str) -> None:
-    _fmt_event(kind, text, job.agent if job else None)
+    _fmt_event(kind, text, alias_of(run, job.agent) if job else None)
 
 
 def _run_engine_foreground(run_id: int) -> None:
@@ -228,14 +243,14 @@ def status(run_id: int | None = typer.Argument(None, help="Run id (default: list
     typer.secho(f"run {r.id} · {r.name} · {r.status}", bold=True)
     typer.echo(f"goal: {r.goal.strip().splitlines()[0][:100]}")
     typer.echo(f"workdir: {r.workdir}\n")
-    for line in job_tree_lines(store.jobs_for_run(r.id)):
+    for line in job_tree_lines(store.jobs_for_run(r.id), parse_project(r.config).label):
         typer.echo(line)
     cost = sum(j.cost_usd for j in store.jobs_for_run(r.id))
     if cost:
         typer.echo(f"\nAPI-equivalent cost: ${cost:.2f}")
 
 
-def job_tree_lines(jobs: list[Job]) -> list[str]:
+def job_tree_lines(jobs: list[Job], label=lambda name: name) -> list[str]:
     by_parent: dict[int | None, list[Job]] = {}
     for j in jobs:
         by_parent.setdefault(j.parent_id, []).append(j)
@@ -243,8 +258,8 @@ def job_tree_lines(jobs: list[Job]) -> list[str]:
 
     def walk(j: Job, prefix: str, last: bool, top: bool) -> None:
         task = " ".join(j.task.split())[:70]
-        label = f"{STATUS_ICONS.get(j.status, '?')} {j.agent} #{j.id} [{j.status}] {task}"
-        out.append(label if top else prefix + ("└── " if last else "├── ") + label)
+        line = f"{STATUS_ICONS.get(j.status, '?')} {label(j.agent)} #{j.id} [{j.status}] {task}"
+        out.append(line if top else prefix + ("└── " if last else "├── ") + line)
         kids = by_parent.get(j.id, [])
         nxt = prefix if top else prefix + ("    " if last else "│   ")
         for i, k in enumerate(kids):
@@ -264,7 +279,7 @@ def logs(
     """Show what the agents of a run have been doing."""
     store = _store()
     r = _resolve_run(store, run_id)
-    agents = {j.id: j.agent for j in store.jobs_for_run(r.id)}
+    agents = _job_names(store, r)
     last = 0
     for e in store.tail_events(r.id, lines):
         _fmt_event(e.kind, e.text, agents.get(e.job_id))
@@ -275,7 +290,7 @@ def logs(
         while True:
             evs = store.events(r.id, after_id=last)
             if evs:
-                agents = {j.id: j.agent for j in store.jobs_for_run(r.id)}
+                agents = _job_names(store, r)
             for e in evs:
                 _fmt_event(e.kind, e.text, agents.get(e.job_id))
                 last = e.id
@@ -363,7 +378,8 @@ def daemon():
         _err(str(e))
     engine = Engine(
         echo=lambda run, job, kind, text: print(
-            f"[run {run.id}] {job.agent if job else '-':>10} {kind:<8} {text.splitlines()[0] if text else ''}",
+            f"[run {run.id}] {alias_of(run, job.agent) if job else '-':>10} {kind:<8} "
+            f"{text.splitlines()[0] if text else ''}",
             flush=True,
         )
     )
