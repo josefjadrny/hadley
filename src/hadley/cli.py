@@ -70,11 +70,29 @@ def _interactive() -> bool:
 
 
 def _ask(text: str) -> str:
-    """Ask for a line of text. Loads readline first, so arrow keys and history edit the line
-    instead of typing escape codes like ^[[D."""
+    """Ask for a line of text with plain input(): with readline loaded, the arrow keys, Backspace
+    and history work. (click's prompt confuses the line editor that uv's Python ships with.)"""
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401
-    return typer.prompt(text, default="", show_default=False).strip()
+    try:
+        return input(f"{text}: ").strip()
+    except EOFError:
+        return ""
+    except KeyboardInterrupt:
+        typer.echo()
+        raise typer.Abort() from None
+
+
+def _confirm(text: str, default: bool) -> bool:
+    """Yes/no question; Enter takes the default."""
+    while True:
+        answer = _ask(f"{text} [{'Y/n' if default else 'y/N'}]").lower()
+        if not answer:
+            return default
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
 
 
 def _open_question(r: Run) -> bool:
@@ -228,7 +246,7 @@ def _run_engine_foreground(run_id: int, lock=None) -> None:
             typer.secho("\nMother's plan:\n", bold=True)
             typer.echo(text.rstrip())
             typer.echo()
-            if typer.confirm("Approve this plan and start the work?", default=True):
+            if _confirm("Approve this plan and start the work?", default=True):
                 _approve_plan(store, r)
                 store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
                 continue
@@ -293,7 +311,7 @@ def init(
             typer.echo(f"{hd} already exists:")
             for item in existing or ["(empty)"]:
                 typer.echo(f"  - {item}")
-            if not typer.confirm("Drop it and start a new project? Everything listed above is deleted.", default=False):
+            if not _confirm("Drop it and start a new project? Everything listed above is deleted.", default=False):
                 typer.echo("Nothing changed.")
                 raise typer.Exit(0)
     if plan_file is not None and not plan_file.expanduser().is_file():
@@ -399,7 +417,7 @@ def run(
         from_plan = True
     plan_path = project_files.plan_path(lp.hadley_dir)
     if not from_plan and plan_file is None and plan_path.is_file() and _interactive():
-        from_plan = typer.confirm(
+        from_plan = _confirm(
             f"A plan exists in {plan_path}. Carry it out? (No: Mother writes a fresh plan)", default=True
         )
     text = (goal or p.goal or "").strip()
