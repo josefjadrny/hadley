@@ -80,7 +80,7 @@ def main():
                 "session_id": sid,
                 "rate_limit_info": {
                     "status": "rejected",
-                    "resetsAt": int(time.time()) + 1,
+                    "resetsAt": int(time.time()) + 3,  # far enough ahead that the engine really pauses
                     "rateLimitType": "five_hour",
                 },
             }
