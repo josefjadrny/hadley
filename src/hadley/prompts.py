@@ -56,6 +56,19 @@ def system_prompt(project: Project, agent_name: str) -> str:
                 "the user approves, and the user may edit the plan."
             )
         parts.append(plan)
+        if project.interactive:
+            parts.append(
+                "## Asking the user\n"
+                "If something you cannot sensibly decide yourself changes the result (the scope, a key "
+                "choice, access you lack), ask with `ask_user`. Put all your open questions into one "
+                "message. Decide small things yourself and note those assumptions in the plan. Hadley "
+                "pauses the run until the user answers, so end your turn after asking."
+            )
+        else:
+            parts.append(
+                "The user cannot answer questions during this run: make sensible assumptions and list "
+                "them in your final report."
+            )
         parts.append(
             "You received the project goal from the user, who is not watching live. Work until the "
             "goal is met or you are blocked, then end with a concise final report: what was built, "
@@ -97,8 +110,16 @@ PLAN_APPROVED = (
 def from_plan(goal: str) -> str:
     return (
         f"{goal.rstrip()}\n\n"
-        "[Hadley] A plan from an earlier run of this project exists. Read it with `plan_read`, check "
-        "the working directory for what is already done, update the plan, and continue from there."
+        "[Hadley] The user has given you a plan, and it counts as approved. Read it with `plan_read`, "
+        "check the working directory for what is already done, and carry it out. Keep the plan up to "
+        "date as you go (tick steps off, add what you learn); you do not need approval again."
+    )
+
+
+def user_answered(question: str, answer: str) -> str:
+    return (
+        "[Hadley] The user answered your question.\n\n"
+        f"Your question:\n{question.strip()}\n\nTheir answer:\n{answer.strip()}\n\nContinue your work."
     )
 
 

@@ -5,6 +5,8 @@
   returns the child's report. Only agents listed in `can_call` are reachable.
 - `plan_read()` / `plan_write(plan)`: for Mother (the root agent) only. The plan
   lives in .hadley/plan.md; other agents get no tool for it.
+- `ask_user(question)`: for Mother, when the project is `interactive`. Hadley
+  pauses the run until the user answers, then resumes Mother with the answer.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from .store import JOB_FINAL, Job, Run, Store
 POLL_SECONDS = 2.0
 
 APPROVAL_REASON = "waiting for plan approval: review with `hadley plan`, approve with `hadley resume`"
+QUESTION_REASON = "Mother has a question: answer with `hadley answer`"
 
 
 def finish_wait(store: Store, parent_id: int) -> None:
@@ -122,13 +125,35 @@ def plan_write_impl(store: Store, job_id: int, plan: str) -> str:
     return "Plan saved."
 
 
-def tools_for(is_root: bool, can_call: list[str]) -> list[str]:
+def ask_user_impl(store: Store, job_id: int, question: str) -> str:
+    found = _root_only(store, job_id)
+    if isinstance(found, str):
+        return found
+    job, run = found
+    if not parse_project(run.config).interactive:
+        return "ERROR: this run is not interactive. Make a sensible assumption and note it in your report."
+    question = question.strip()
+    if not question:
+        return "ERROR: the question is empty."
+    store.update_run(
+        run.id, question=question, answer=None, status="paused", paused_until=None, pause_reason=QUESTION_REASON
+    )
+    store.add_event(run.id, job.id, "ask", f"asks: {question}")
+    return (
+        "Question sent. Hadley pauses the run until the user answers. End your turn now with a one-line "
+        "note; you will be resumed in this conversation with the answer."
+    )
+
+
+def tools_for(is_root: bool, can_call: list[str], interactive: bool = False) -> list[str]:
     """Names of the Hadley MCP tools an agent gets (for --allowedTools)."""
     tools = []
     if can_call:
         tools.append("mcp__hadley__delegate")
     if is_root:
         tools += ["mcp__hadley__plan_read", "mcp__hadley__plan_write"]
+        if interactive:
+            tools.append("mcp__hadley__ask_user")
     return tools
 
 
@@ -171,5 +196,17 @@ def serve(job_id: int) -> None:
         )
         async def plan_write(plan: str) -> str:
             return plan_write_impl(store, job_id, plan)
+
+        if project.interactive:
+
+            @mcp.tool(
+                description=(
+                    "Ask the user a question and pause until they answer. Use it only when the answer "
+                    "changes the result and you cannot decide sensibly yourself. Put all your open "
+                    "questions into one message, numbered. After calling it, end your turn."
+                )
+            )
+            async def ask_user(question: str) -> str:
+                return ask_user_impl(store, job_id, question)
 
     mcp.run("stdio")

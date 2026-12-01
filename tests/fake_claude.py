@@ -6,6 +6,7 @@ tool over MCP. Behaviour is driven by the task text:
 
   DELEGATE <agent> <task...>   call delegate (one line per call)
   PLAN <text>                  call plan_write with <text> (`|` becomes a newline)
+  ASK <question>               call ask_user with <question>
   LIMIT_ONCE ...               (task prefix) first attempt hits a usage limit
   FAIL_ONCE ...                (task prefix) first attempt fails with an error
   OVERFLOW_ONCE ...            (task prefix) first session runs out of context
@@ -137,6 +138,12 @@ def main():
             )
             if "pauses the run" in reports[-1]:
                 break  # like Mother: end the turn and wait for approval
+        if line.startswith("ASK "):
+            if "mcp__hadley__ask_user" not in allowed:
+                reports.append("no ask tool")
+                continue
+            reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "ask_user", {"question": line[4:]})))
+            break  # like Mother: end the turn and wait for the answer
         if line.startswith("DELEGATE "):
             _, callee, sub = line.split(" ", 2)
             out(

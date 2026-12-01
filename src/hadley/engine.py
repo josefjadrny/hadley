@@ -298,7 +298,7 @@ class Engine:
         agent = project.agents[job.agent]
         hadley_dir = project_files.hadley_dir_of(run)
         skill_dirs = [(hadley_dir / s.path).resolve() for s in agent.skills if isinstance(s, Skill)]
-        tools = tools_for(job.parent_id is None, agent.can_call)
+        tools = tools_for(job.parent_id is None, agent.can_call, project.interactive)
         server = None
         if tools:
             server = {
@@ -346,6 +346,10 @@ class Engine:
             # the user approved Mother's plan (maybe after editing it): tell her first
             prompt = prompts.PLAN_APPROVED + "\n\n" + prompt
             self.store.update_run(run.id, plan_state="active")
+        if job.parent_id is None and fresh.answer is not None:
+            # the user answered Mother's question: hand her the answer
+            prompt = prompts.user_answered(fresh.question or "", fresh.answer) + "\n\n" + prompt
+            self.store.update_run(run.id, question=None, answer=None)
 
         self.store.update_job(
             job.id,
@@ -383,8 +387,10 @@ class Engine:
         now = time.time()
 
         run_now = self.store.get_run(run.id)
-        if out.kind == "done" and job.parent_id is None and run_now.plan_state == "pending":
-            # Mother ended her turn after writing the plan: wait for approval, then resume her
+        waiting_on_user = run_now.plan_state == "pending" or (run_now.question and run_now.answer is None)
+        if out.kind == "done" and job.parent_id is None and (waiting_on_user or run_now.answer is not None):
+            # Mother ended her turn after writing the plan or asking a question: wait for the user, then
+            # resume her
             self.store.update_job(job.id, status="queued", cost_usd=cost, session_id=sid or job.session_id)
             return
 

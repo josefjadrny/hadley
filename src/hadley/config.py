@@ -166,6 +166,9 @@ class Project(_Strict):
     workdir: str = Field(
         default=".", description="Where agents work, relative to the project folder (the one holding .hadley/)."
     )
+    interactive: bool = Field(
+        default=True, description="Mother may pause the run to ask you a question when she is unsure."
+    )
     plan_approval: bool = Field(
         default=False, description="Pause after Mother writes her plan until the user approves it."
     )
@@ -421,6 +424,7 @@ goal: |
 
 workdir: .             # where agents work: the project folder (the one holding .hadley/)
 plan_approval: false   # true: pause after Mother writes her plan until you approve it
+interactive: true      # Mother may pause the run to ask you a question (false: she decides alone)
 root: mother           # Mother: the agent that receives the task
 
 defaults:
@@ -445,6 +449,20 @@ limits:
 #     args: ["@playwright/mcp@latest"]
 """
 )
+
+
+def fill_template(text: str, *, goal: str | None = None, plan_approval: bool | None = None) -> str:
+    """Put the goal and the plan_approval choice into a project file made from a template."""
+    if goal and goal.strip():
+        block = "\n".join(("  " + line) if line.strip() else "" for line in goal.strip().splitlines())
+        marker = "goal: |\n  " + GOAL_PLACEHOLDER
+        if marker not in text:
+            raise ValueError("the project file has no goal placeholder")
+        text = text.replace(marker, "goal: |\n" + block, 1)
+    if plan_approval is not None:
+        text = text.replace("plan_approval: false", f"plan_approval: {str(plan_approval).lower()}", 1)
+    return text
+
 
 TEMPLATES = {
     # Just Mother: research, analysis, writing, coding, whatever the goal needs.

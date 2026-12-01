@@ -35,6 +35,7 @@ KIND_STYLE = {
     "limit": "yellow",
     "info": "yellow",
     "plan": "green",
+    "ask": "magenta",
 }
 
 
@@ -133,6 +134,12 @@ class HadleyApp(App):
                 pause,
                 f"   jobs: {len(jobs)}" + (f"   cost: ${cost:.2f}" if cost else ""),
                 "\n",
+                (
+                    f"? Mother asks: {' '.join(run.question.split())[:300]}   (answer with `hadley answer`)\n",
+                    "bold magenta",
+                )
+                if run.question and run.answer is None
+                else "",
                 (" ".join(run.goal.split())[:200], "dim"),
             )
         )
@@ -208,6 +215,9 @@ class HadleyApp(App):
         if self.run_id is None:
             return
         run = self.store.get_run(self.run_id)
+        if run and run.question and run.answer is None:
+            self.notify("Mother is waiting for your answer: run `hadley answer` in a terminal", severity="warning")
+            return
         if run and run.status == "paused":
             self.store.update_run(run.id, status="running", paused_until=None, pause_reason=None)
             self.store.add_event(run.id, None, "info", "resumed by user")

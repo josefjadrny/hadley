@@ -17,6 +17,7 @@ from .config import (
     HADLEY_DIR,
     TEMPLATES,
     MissingEnv,
+    fill_template,
     find_project_file,
     load_project,
     mcp_launch_config,
@@ -43,8 +44,10 @@ KIND_COLORS = {
     "error": typer.colors.RED,
     "limit": typer.colors.YELLOW,
     "plan": typer.colors.GREEN,
+    "ask": typer.colors.MAGENTA,
     "info": typer.colors.YELLOW,
 }
+PLAN_GOAL = "Carry out the plan."
 STATUS_ICONS = {
     "queued": "·",
     "running": "▶",
@@ -59,6 +62,37 @@ STATUS_ICONS = {
 def _err(msg: str) -> None:
     typer.secho(f"error: {msg}", fg=typer.colors.RED, err=True)
     raise typer.Exit(1)
+
+
+def _interactive() -> bool:
+    """Can we ask the user something? (not in scripts, pipes or CI)"""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _open_question(r: Run) -> bool:
+    return bool(r.question) and r.answer is None
+
+
+def _show_question(r: Run) -> None:
+    typer.secho(f"\n{alias_of(r, r.config.get('root', 'mother'))} has a question:", fg=typer.colors.MAGENTA, bold=True)
+    for line in r.question.strip().splitlines():
+        typer.echo(f"  {line}")
+    typer.echo()
+
+
+def _set_answer(store: Store, r: Run, text: str) -> None:
+    store.update_run(r.id, answer=text.strip(), status="running", paused_until=None, pause_reason=None)
+    store.add_event(r.id, None, "info", "the user answered: " + " ".join(text.split())[:200])
+
+
+def _prompt_answer(store: Store, r: Run) -> bool:
+    """Ask the user for the answer to Mother's question in the terminal. False if they skip it."""
+    _show_question(r)
+    text = typer.prompt("Your answer (Enter to answer later)", default="", show_default=False).strip()
+    if not text:
+        return False
+    _set_answer(store, r, text)
+    return True
 
 
 def _store() -> Store:
@@ -148,28 +182,56 @@ def _echo(run: Run, job: Job | None, kind: str, text: str) -> None:
 
 
 def _run_engine_foreground(run_id: int, lock=None) -> None:
-    lock = lock or try_lock(paths.run_lock_path(run_id))
-    if lock is None:
-        typer.echo(f"Run {run_id} is already being worked on by another Hadley process (e.g. the service).")
-        typer.echo("Following its log; Ctrl-C stops following, not the run.\n")
-        _follow(_store(), _store().get_run(run_id), lines=50)
-        return
-    engine = Engine(only_run=run_id, stop_when_idle=True, echo=_echo, run_lock=lock)
-    loop = asyncio.new_event_loop()
+    store = _store()
+    while True:
+        lock = lock or try_lock(paths.run_lock_path(run_id))
+        if lock is None:
+            typer.echo(f"Run {run_id} is already being worked on by another Hadley process (e.g. the service).")
+            typer.echo("Following its log; Ctrl-C stops following, not the run.\n")
+            _follow(store, store.get_run(run_id), lines=50)
+            return
+        engine = Engine(only_run=run_id, stop_when_idle=True, echo=_echo, run_lock=lock)
+        loop = asyncio.new_event_loop()
+        stopped = False
 
-    def _sigint(*_):
-        typer.secho("\nstopping… (state is saved; continue with `hadley resume`)", fg=typer.colors.YELLOW)
-        engine.stop()
+        def _sigint(*_, engine=engine):
+            nonlocal stopped
+            stopped = True
+            typer.secho("\nstopping… (state is saved; continue with `hadley resume`)", fg=typer.colors.YELLOW)
+            engine.stop()
 
-    loop.add_signal_handler(signal.SIGINT, _sigint)
-    loop.add_signal_handler(signal.SIGTERM, _sigint)
-    try:
-        loop.run_until_complete(engine.serve())
-    finally:
-        loop.close()
-        lock.close()
-    run = Store().get_run(run_id)
-    _print_summary(run)
+        loop.add_signal_handler(signal.SIGINT, _sigint)
+        loop.add_signal_handler(signal.SIGTERM, _sigint)
+        try:
+            loop.run_until_complete(engine.serve())
+        finally:
+            loop.close()
+            lock.close()
+        lock = None
+        r = store.get_run(run_id)
+        if stopped or r.status != "paused" or not _interactive():
+            break
+        # the run waits for the user: ask right here instead of sending them to other commands
+        if _open_question(r):
+            if _prompt_answer(store, r):
+                continue
+        elif r.plan_state == "pending":
+            text = project_files.plan_for_run(r) or "(empty plan)"
+            typer.secho("\nMother's plan:\n", bold=True)
+            typer.echo(text.rstrip())
+            typer.echo()
+            if typer.confirm("Approve this plan and start the work?", default=True):
+                _approve_plan(store, r)
+                store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
+                continue
+        break
+    _print_summary(store.get_run(run_id))
+
+
+def _approve_plan(store: Store, r: Run) -> None:
+    store.update_run(r.id, plan_state="approved")
+    store.add_event(r.id, None, "info", "plan approved by user")
+    typer.secho("plan approved", fg=typer.colors.GREEN)
 
 
 def _print_summary(run: Run) -> None:
@@ -180,6 +242,9 @@ def _print_summary(run: Run) -> None:
         typer.echo(run.result)
     elif run.status == "failed" and run.error:
         typer.echo(run.error)
+    elif _open_question(run):
+        _show_question(run)
+        typer.echo('answer with: hadley answer "…"   (or `hadley answer` to type it)')
     elif run.plan_state == "pending":
         typer.echo("Mother's plan is ready for your review:")
         typer.echo(f"  hadley plan {run.id}      read it (edit .hadley/plan.md if you like)")
@@ -199,8 +264,13 @@ def init(
         "minimal", "--template", "-t", help=f"Starter tree: {', '.join(TEMPLATES)}. minimal = Mother only."
     ),
     force: bool = typer.Option(False, "--force", help="Replace an existing .hadley/ folder without asking."),
+    goal: str | None = typer.Option(None, "--goal", "-g", help="The task for Mother (asked for if left out)."),
+    plan_file: Path | None = typer.Option(
+        None, "--plan", help="Your own plan (a Markdown file). It counts as approved; Mother carries it out."
+    ),
+    no_input: bool = typer.Option(False, "--no-input", help="Don't ask anything; just create the file."),
 ):
-    """Create .hadley/hadley.yaml in a project folder (by default with Mother only)."""
+    """Create .hadley/hadley.yaml in a project folder and hand Mother the task."""
     if template not in TEMPLATES:
         _err(f"unknown template '{template}' (choose from: {', '.join(TEMPLATES)})")
     directory = directory.expanduser().resolve()
@@ -218,13 +288,51 @@ def init(
             if not typer.confirm("Drop it and start a new project? Everything listed above is deleted.", default=False):
                 typer.echo("Nothing changed.")
                 raise typer.Exit(0)
+    if plan_file is not None and not plan_file.expanduser().is_file():
+        _err(f"plan file not found: {plan_file}")
+    ask = _interactive() and not no_input
+    if ask and goal is None:
+        typer.echo()
+        goal = typer.prompt(
+            "What should Mother do? Describe the task (Enter to write it into the file later)",
+            default="",
+            show_default=False,
+        ).strip()
+    if ask and plan_file is None:
+        while True:
+            given = typer.prompt(
+                "Do you already have a plan? Path to a Markdown file (Enter: Mother writes the plan)",
+                default="",
+                show_default=False,
+            ).strip()
+            if not given or Path(given).expanduser().is_file():
+                plan_file = Path(given) if given else None
+                break
+            typer.secho(f"no such file: {given}", fg=typer.colors.RED)
+    if plan_file is not None and not goal:
+        goal = PLAN_GOAL
+    # asked in a terminal: you see Mother's plan and approve it with Enter before work starts
+    approval = True if ask and plan_file is None else None
+
     directory.mkdir(parents=True, exist_ok=True)
     project_name = name or directory.name
-    f = project_files.init_project(directory, TEMPLATES[template].format(name=project_name), wipe=True)
-    typer.echo(f"created {f}")
-    typer.echo("Next: write your task under `goal:`, then run `hadley validate` and `hadley run`.")
+    text = fill_template(TEMPLATES[template].format(name=project_name), goal=goal, plan_approval=approval)
+    f = project_files.init_project(directory, text, wipe=True)
+    if plan_file is not None:
+        project_files.write_plan(f.parent, plan_file.expanduser().read_text())
+    typer.secho(f"created {f}", fg=typer.colors.GREEN)
+    if plan_file is not None:
+        typer.echo(f"your plan is in {project_files.plan_path(f.parent)}")
     typer.echo(f"Tip: add `{HADLEY_DIR}/` to your project's .gitignore to keep Hadley private,")
     typer.echo("     or commit it to share the team and the plan.")
+    if goal and ask:
+        typer.echo()
+        run(path=directory, goal=None, detach=False, from_plan=plan_file is not None, plan_file=None)
+        return
+    if not goal:
+        typer.echo("Next: write your task under `goal:`, then run `hadley validate` and `hadley run`.")
+    else:
+        typer.echo("Start with: hadley run" + (" --from-plan" if plan_file is not None else ""))
 
 
 def _mcp_env_problems(p) -> list[str]:
@@ -271,7 +379,12 @@ def run(
     path: Path | None = typer.Argument(None, help="Project folder (default: this folder or a parent)."),
     goal: str | None = typer.Option(None, "--goal", "-g", help="The task; overrides `goal:` in the file."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Queue the run for the background service."),
-    from_plan: bool = typer.Option(False, "--from-plan", help="Continue from the plan in .hadley/plan.md."),
+    from_plan: bool = typer.Option(
+        False, "--from-plan", help="Carry out the plan in .hadley/plan.md (counts as approved)."
+    ),
+    plan_file: Path | None = typer.Option(
+        None, "--plan", help="Start from your own plan (a Markdown file). It counts as approved."
+    ),
 ):
     """Start a run: hand the task to Mother."""
     try:
@@ -279,7 +392,19 @@ def run(
     except Exception as e:
         _err(str(e))
     p = lp.project
+    if plan_file is not None:
+        if not plan_file.expanduser().is_file():
+            _err(f"plan file not found: {plan_file}")
+        plan_text = plan_file.expanduser().read_text()
+        from_plan = True
+    plan_path = project_files.plan_path(lp.hadley_dir)
+    if not from_plan and plan_file is None and plan_path.is_file() and _interactive():
+        from_plan = typer.confirm(
+            f"A plan exists in {plan_path}. Carry it out? (No: Mother writes a fresh plan)", default=True
+        )
     text = (goal or p.goal or "").strip()
+    if (not text or text == GOAL_PLACEHOLDER) and from_plan:
+        text = PLAN_GOAL
     if not text or text == GOAL_PLACEHOLDER:
         _err("no goal: set `goal:` in the project file or pass --goal")
     for name in {a.provider for a in p.agents.values()}:
@@ -297,12 +422,13 @@ def run(
             f"run {b.id} ({b.status}) is still active in {lp.workdir}. Two runs in one workdir would "
             f"overwrite each other's files. Wait for it, or stop it with `hadley cancel {b.id}`."
         )
-    plan_file = project_files.plan_path(lp.hadley_dir)
-    if from_plan and not plan_file.is_file():
-        _err(f"no plan to continue from ({plan_file} does not exist)")
-    if not from_plan and plan_file.is_file():
+    if plan_file is not None:
+        project_files.write_plan(lp.hadley_dir, plan_text)
+    if from_plan and not plan_path.is_file():
+        _err(f"no plan to continue from ({plan_path} does not exist)")
+    if not from_plan and plan_path.is_file():
         # the previous run's plan is archived in .hadley/runs/; keep one loose copy just in case
-        plan_file.replace(plan_file.with_name("plan.previous.md"))
+        plan_path.replace(plan_path.with_name("plan.previous.md"))
         typer.echo("starting with a fresh plan (the previous one is in .hadley/plan.previous.md;")
         typer.echo("use --from-plan to continue from a plan instead)")
     lp.workdir.mkdir(parents=True, exist_ok=True)
@@ -314,6 +440,7 @@ def run(
         workdir=str(lp.workdir),
         root_agent=p.root,
         root_task=prompts.from_plan(text) if from_plan else None,
+        plan_state="active" if from_plan else None,
     )
     # claim the run at once, so a running service does not pick it up first
     lock = None if detach else try_lock(paths.run_lock_path(r.id))
@@ -349,7 +476,9 @@ def status(
             extra = ""
             if r.status == "paused" and r.paused_until:
                 extra = f" until {time.strftime('%H:%M', time.localtime(r.paused_until))} ({r.pause_reason})"
-            if r.status in ("queued", "running", "paused") and not run_claimed(r.id):
+            if _open_question(r):
+                extra += "  ? Mother asks you something: hadley answer"
+            elif r.status in ("queued", "running", "paused") and not run_claimed(r.id):
                 extra += f"  ⚠ nothing is working on it: hadley resume {r.id}"
             started = time.strftime("%Y-%m-%d %H:%M", time.localtime(r.created_at))
             typer.echo(f"{STATUS_ICONS.get(r.status, '?')} {r.id:>4}  {r.status:<9}{extra}  {started}  {r.name}")
@@ -359,6 +488,8 @@ def status(
     typer.secho(f"run {r.id} · {r.name} · {r.status}", bold=True)
     typer.echo(f"goal: {r.goal.strip().splitlines()[0][:100]}")
     typer.echo(f"workdir: {r.workdir}\n")
+    if _open_question(r):
+        _show_question(r)
     for line in job_tree_lines(store.jobs_for_run(r.id), parse_project(r.config).label):
         typer.echo(line)
     cost = sum(j.cost_usd for j in store.jobs_for_run(r.id))
@@ -439,14 +570,44 @@ def resume(
             _retry_failed(store, r)
         else:
             _err(f"run {r.id} is {r.status}")
+    if _open_question(r):
+        if not _interactive():
+            _err(f'Mother is waiting for your answer: hadley answer "…" (run {r.id})')
+        if not _prompt_answer(store, r):
+            typer.echo("Nothing changed. The run waits for your answer.")
+            raise typer.Exit(0)
     if r.plan_state == "pending":
-        store.update_run(r.id, plan_state="approved")
-        store.add_event(r.id, None, "info", "plan approved by user")
-        typer.secho("plan approved", fg=typer.colors.GREEN)
+        _approve_plan(store, r)
     store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
     store.add_event(r.id, None, "info", "resumed by user")
     if detach or daemon_running() or run_claimed(r.id):
         typer.echo(f"run {r.id} resumed. Follow with: hadley logs -f {r.id}")
+        return
+    _run_engine_foreground(r.id)
+
+
+@app.command()
+def answer(
+    text: str | None = typer.Argument(None, help="Your answer (asked for if left out)."),
+    run_id: int | None = typer.Option(None, "--run", "-r", help="Run id (default: latest of this project)."),
+    detach: bool = typer.Option(False, "--detach", "-d", help="Leave the rest to the background service."),
+):
+    """Answer Mother's question; the run continues."""
+    store = _store()
+    r = _resolve_run(store, run_id)
+    if not _open_question(r):
+        _err(f"run {r.id} has no open question")
+    if text is None:
+        if not _interactive():
+            _err('give the answer as an argument: hadley answer "…"')
+        if not _prompt_answer(store, r):
+            typer.echo("Nothing changed. The run waits for your answer.")
+            return
+    else:
+        _set_answer(store, r, text)
+    typer.secho("answer sent", fg=typer.colors.GREEN)
+    if detach or daemon_running() or run_claimed(r.id):
+        typer.echo(f"Mother continues. Follow with: hadley logs -f {r.id}")
         return
     _run_engine_foreground(r.id)
 

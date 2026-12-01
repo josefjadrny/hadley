@@ -400,9 +400,9 @@ async def test_engine_skips_run_claimed_by_another_process(env):
     assert store.get_run(run.id).status == "done"
 
 
-def _cli(args, cwd, monkeypatch):
+def _cli(args, cwd, monkeypatch, input=None):
     monkeypatch.chdir(cwd)
-    return CliRunner().invoke(app, args)
+    return CliRunner().invoke(app, args, input=input)
 
 
 def test_run_refuses_busy_workdir_and_status_is_scoped_to_folder(env, monkeypatch):
@@ -638,3 +638,101 @@ def test_run_refuses_when_mcp_env_missing(env, monkeypatch):
     f.write_text(yaml.safe_dump(data))
     res = _cli(["run", "-d"], proj, monkeypatch)
     assert res.exit_code == 1 and "FAKE_TOKEN" in res.output
+
+
+# ---- talking to the user: questions, init prompts, own plans ------------------------
+
+
+async def test_mother_asks_and_gets_the_answer(env):
+    store, run = make_run(env, "ASK Which database?")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.question == "Which database?" and r.answer is None
+    assert any(e.kind == "ask" for e in store.events(run.id))
+
+    store.update_run(run.id, answer="Postgres", status="running")  # what `hadley answer` does
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    assert r.question is None and r.answer is None
+    last = [c for c in calls(env) if c["agent"] == "mother"][-1]
+    assert last["resumed"] and "Postgres" in last["prompt"] and "Which database?" in last["prompt"]
+
+
+async def test_no_questions_when_not_interactive(env):
+    store, run = make_run(env, "ASK anything?", interactive=False)
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done" and "no ask tool" in r.result
+
+
+def test_fill_template():
+    from hadley.config import TEMPLATES, fill_template
+
+    text = fill_template(TEMPLATES["minimal"].format(name="x"), goal="Build it.\nWith tests.", plan_approval=True)
+    p = parse_project(__import__("yaml").safe_load(text))
+    assert p.goal == "Build it.\nWith tests.\n" and p.plan_approval and p.interactive
+
+
+def test_init_asks_for_the_task_and_starts(env, monkeypatch):
+    import hadley.cli as cli
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    d = env / "proj"
+    res = _cli(["init", str(d)], env, monkeypatch, input="solo task from init\n\n")
+    assert res.exit_code == 0, res.output
+    p = parse_project(__import__("yaml").safe_load((d / ".hadley" / "hadley.yaml").read_text()))
+    assert p.goal.strip() == "solo task from init" and p.plan_approval
+    r = Store().list_runs(limit=1)[0]
+    assert r.status == "done" and r.goal == "solo task from init"
+
+
+def test_init_with_own_plan(env, monkeypatch):
+    import hadley.cli as cli
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    mine = env / "my-plan.md"
+    mine.write_text("- [ ] step one\n- [ ] step two\n")
+    d = env / "proj"
+    res = _cli(["init", str(d)], env, monkeypatch, input=f"\n{mine}\n")
+    assert res.exit_code == 0, res.output
+    assert (d / ".hadley" / "plan.md").read_text().startswith("- [ ] step one")
+    r = Store().list_runs(limit=1)[0]
+    assert r.goal == cli.PLAN_GOAL and r.plan_state == "active" and r.status == "done"
+    first = [c for c in calls(env) if c["agent"] == "mother"][0]
+    assert "given you a plan" in first["prompt"]
+
+
+def test_init_without_terminal_only_creates_the_file(env, monkeypatch):
+    d = env / "proj"
+    res = _cli(["init", str(d)], env, monkeypatch)
+    assert res.exit_code == 0 and "write your task" in res.output
+    assert Store().list_runs(limit=1) == []
+
+
+def test_run_with_own_plan_file(env, monkeypatch):
+    d = env / "proj"
+    assert _cli(["init", str(d), "--goal", "build it"], env, monkeypatch).exit_code == 0
+    mine = env / "p.md"
+    mine.write_text("- [ ] do the thing\n")
+    res = _cli(["run", "-d", "--plan", str(mine)], d, monkeypatch)
+    assert res.exit_code == 0, res.output
+    r = Store().list_runs(limit=1)[0]
+    assert r.plan_state == "active" and (d / ".hadley" / "plan.md").read_text() == "- [ ] do the thing\n"
+
+
+def test_answer_command(env, monkeypatch):
+    d = env / "proj"
+    assert _cli(["init", str(d), "--goal", "x"], env, monkeypatch).exit_code == 0
+    assert _cli(["run", "-d"], d, monkeypatch).exit_code == 0
+    store = Store()
+    r = store.list_runs(limit=1)[0]
+    res = _cli(["answer", "nope"], d, monkeypatch)
+    assert res.exit_code == 1 and "no open question" in res.output
+    store.update_run(r.id, question="Which colour?", status="paused", pause_reason="q")
+    res = _cli(["status"], d, monkeypatch)
+    assert "hadley answer" in res.output
+    res = _cli(["answer", "blue", "-d"], d, monkeypatch)
+    assert res.exit_code == 0, res.output
+    r = store.get_run(r.id)
+    assert r.answer == "blue" and r.status == "running"

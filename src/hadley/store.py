@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS runs (
     paused_until  REAL,
     pause_reason  TEXT,
     plan_state    TEXT,
+    question      TEXT,
+    answer        TEXT,
     result        TEXT,
     error         TEXT,
     created_at    REAL NOT NULL,
@@ -85,6 +87,8 @@ class Run:
     paused_until: float | None
     pause_reason: str | None
     plan_state: str | None  # None, "pending" (waiting for approval), "approved", "active"
+    question: str | None  # Mother's open question to the user
+    answer: str | None  # the user's answer, until it is delivered to Mother
     result: str | None
     error: str | None
     created_at: float
@@ -141,6 +145,9 @@ class Store:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)")}
         if "plan_state" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN plan_state TEXT")
+        for col in ("question", "answer"):
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -167,13 +174,14 @@ class Store:
         workdir: str,
         root_agent: str,
         root_task: str | None = None,
+        plan_state: str | None = None,
     ) -> tuple[Run, Job]:
         now = time.time()
         with self.tx() as c:
             cur = c.execute(
-                "INSERT INTO runs(name, project_path, config_json, goal, workdir, status,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                (name, project_path, json.dumps(config), goal, workdir, "queued", now, now),
+                "INSERT INTO runs(name, project_path, config_json, goal, workdir, status, plan_state,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (name, project_path, json.dumps(config), goal, workdir, "queued", plan_state, now, now),
             )
             run_id = cur.lastrowid
             cur = c.execute(
