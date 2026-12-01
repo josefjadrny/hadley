@@ -87,14 +87,14 @@ description: A small self-hosted CRM.
 goal: |
   Build a CRM web app with contacts, a deals pipeline and a dashboard.
 workdir: ./workspace       # where agents work (relative to this file)
-root: mother               # the agent that receives the goal
+root: mother               # Mother: the agent that receives the task
 
 defaults:                  # applied to every agent unless it overrides them
   provider: claude-code
   permission_mode: bypassPermissions
 
 limits:
-  max_depth: 4             # how deep delegation may go below the root
+  max_depth: 4             # how deep delegation may go below Mother
   max_jobs: 100            # agent invocations per run
   retries: 2               # retries for a failed invocation
   on_usage_limit: pause    # pause until the window resets, or: fail

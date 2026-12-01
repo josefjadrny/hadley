@@ -170,7 +170,7 @@ def run(
     goal: str | None = typer.Option(None, "--goal", "-g", help="Main prompt; overrides `goal:` in the file."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Queue the run for the background service."),
 ):
-    """Start a run: hand the goal to the root agent."""
+    """Start a run: hand the task to Mother."""
     try:
         lp = load_project(path)
     except Exception as e:

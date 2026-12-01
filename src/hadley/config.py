@@ -62,7 +62,7 @@ class Agent(_Strict):
 
 
 class Limits(_Strict):
-    max_depth: int = Field(default=4, ge=1, description="Max delegation depth below the root.")
+    max_depth: int = Field(default=4, ge=1, description="Max delegation depth below Mother.")
     max_jobs: int = Field(default=100, ge=1, description="Max agent invocations per run.")
     retries: int = Field(default=2, ge=0, description="Retries for a failed agent invocation.")
     on_usage_limit: Literal["pause", "fail"] = "pause"
@@ -73,7 +73,7 @@ class Project(_Strict):
     version: int = SCHEMA_VERSION
     name: str
     description: str | None = None
-    goal: str | None = Field(default=None, description="Default main prompt for the root agent.")
+    goal: str | None = Field(default=None, description="The task handed to Mother (the root agent).")
     workdir: str = Field(default="./workspace", description="Where agents work, relative to this file.")
     root: str = Field(default="mother", description="The agent that receives the goal.")
     defaults: dict = Field(default_factory=dict, description="Default values applied to every agent.")
@@ -227,14 +227,14 @@ version: 1
 name: {name}
 description: A short description of the project.
 
-# The main prompt handed to the root agent. Override with `hadley run --goal`.
+# The task you hand to Mother. Override with `hadley run --goal "..."`.
 goal: |
   """
     + GOAL_PLACEHOLDER
     + """
 
 workdir: ./workspace   # where agents read and write files
-root: mother           # the agent that receives the goal
+root: mother           # Mother: the agent that receives the task
 
 defaults:
   provider: claude-code
