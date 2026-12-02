@@ -20,8 +20,12 @@ import time
 from .base import AgentSpec, EventSink, Outcome
 
 # Delegated work can take hours (and may wait out a usage window), so the
-# delegate tool call must not time out on the Claude Code side.
-MCP_TOOL_TIMEOUT_MS = str(30 * 24 * 3600 * 1000)
+# delegate tool call must not time out on the Claude Code side. Two limits apply:
+# MCP_TOOL_TIMEOUT is the wall-clock limit per call (Claude Code caps it at
+# 2^31-1 ms, about 24 days), and CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT cuts a
+# stdio tool call off after 30 minutes without output unless set to 0 (off).
+MCP_TOOL_TIMEOUT_MS = str(2**31 - 1)
+MCP_TIMEOUT_ENV = {"MCP_TOOL_TIMEOUT": MCP_TOOL_TIMEOUT_MS, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0"}
 
 _LIMIT_RE = re.compile(
     r"(usage limit|rate limit|hit your limit|limit reached|out of (extra )?usage|resets? at|resets \d)",
@@ -114,7 +118,7 @@ class ClaudeCodeProvider:
                 await r
 
         cmd = self.build_command(spec, session_id=session_id, resume=resume)
-        env = {**os.environ, **spec.env, "MCP_TOOL_TIMEOUT": MCP_TOOL_TIMEOUT_MS}
+        env = {**os.environ, **spec.env, **MCP_TIMEOUT_ENV}
         spec.workdir.mkdir(parents=True, exist_ok=True)
         proc = await asyncio.create_subprocess_exec(
             *cmd,

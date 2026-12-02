@@ -31,7 +31,12 @@ def system_prompt(project: Project, agent_name: str, planning: bool = False) -> 
             "How to delegate well:\n"
             "- An agent sees only the task text you send, not this conversation. Make each task "
             "self-contained: the goal, the relevant files or decisions, and what 'done' means.\n"
-            "- Delegation is sequential: the call returns when that agent finishes, with its report.\n"
+            "- Only one agent works at a time: a `delegate` call blocks until that agent finishes and "
+            "returns its report. Never start a second `delegate` call before the first one returned, "
+            "and do not work alongside the agent (no builds, tests or edits of your own meanwhile).\n"
+            "- If a `delegate` call ever ends without the agent's report, the agent may still be "
+            "working. Do not hand the same task out again and do not wait by polling files: end your "
+            "turn, and Hadley resumes you with the report once the agent finishes.\n"
             "- Check each report before relying on it. Send follow-up tasks when something is missing.\n"
             "- Ask for short reports. Anything long (designs, logs, findings) should be written to files "
             "in the working directory, so you can open just what you need.\n"
@@ -167,9 +172,9 @@ def resume_after_child(agent: str, status: str, result: str | None, error: str |
     else:
         body = f"It did not finish ({status}): {error or 'no details'}"
     return (
-        "[Hadley] Your session was interrupted while you waited on a `delegate` call to "
-        f"'{agent}'. That call's result is below, since the original tool call could not return "
-        f"it.\n\n{body}\n\nContinue your work from here."
+        f"[Hadley] The result of your `delegate` call to '{agent}' did not reach you through that "
+        "call (your session was interrupted, the call was cut off, or you ended your turn while "
+        f"the agent was still working), so here it is.\n\n{body}\n\nContinue your work from here."
     )
 
 

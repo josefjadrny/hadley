@@ -381,7 +381,9 @@ Notes:
 5. **Each agent gets only its own tools.** It sees the MCP servers in its `mcp` list and its own
    skills, and nothing from `.hadley/`.
 6. **Agents take turns.** Within a run, one agent works at a time; its callers wait for its
-   report.
+   report. A second `delegate` call is refused while the first agent still works, and an agent
+   never finishes while one of its agents is still working: it waits and continues with the
+   report. A `delegate` call never times out, however long the work takes.
 
 ### What happens when…
 
@@ -391,6 +393,7 @@ Notes:
 | **The machine restarts or crashes** | With the service installed, the run continues after the restart. Without it, `hadley status` flags the run and `hadley resume` continues it. |
 | **An agent was mid-step** | That one step is lost; finished work and files are kept. The agent is told it was interrupted and checks the workdir. |
 | **A restart hit while a parent waited on a child** | The child continues first. Then the parent is resumed and given the child's report, so the delegation is not repeated. |
+| **A `delegate` call is cut off before the report arrives** | The report is not lost. It comes with the agent's next call to a Hadley tool, or, if the agent ends its turn first, Hadley resumes it with the report once the child finishes. |
 | **An agent fails** | It is retried (`limits.retries`) in the same session. After that the job fails, and the parent receives the error and decides what to do. |
 | **An agent runs out of context** | Long conversations are summarised automatically (`context_window` sets when). If one still outgrows the model, Hadley starts that agent in a **new session** with its original task and a note to continue from the files already in the workdir. Mother re-reads her plan first. |
 | **A report is very long** | Agents are asked to keep reports short and put details in files. Anything over `limits.max_report_chars` is cut off, so one report can't fill Mother's context. |

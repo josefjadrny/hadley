@@ -5,7 +5,9 @@ moment (reboot, Ctrl-C, `hadley pause`, a usage limit) and pick up where it left
 off. A job whose process is gone is resumed in the same Claude session.
 
 v1 runs delegation sequentially: within a run, at most one job is actively
-working; its ancestors are `waiting` on their delegate calls.
+working; its ancestors are `waiting` on their delegate calls. A job with an
+unfinished child is never started or finished: it waits, and resumes with the
+child's report once the child is done.
 """
 
 from __future__ import annotations
@@ -233,9 +235,19 @@ class Engine:
         jobs = self.store.jobs_for_run(run.id)
         if any(j.status == "running" for j in jobs):
             return  # sequential: someone is already working
-        queued = [j for j in jobs if j.status == "queued"]
-        if queued:
-            self._start(run, queued[0])
+        for j in jobs:
+            if j.status != "queued":
+                continue
+            if self._has_unfinished_children(j.id):
+                # e.g. Mother after a usage-limit pause, while her delegate is still queued: the
+                # child goes first, then she resumes with its report
+                self.store.update_job(j.id, status="waiting")
+                continue
+            self._start(run, j)
+            return
+
+    def _has_unfinished_children(self, job_id: int) -> bool:
+        return any(k.status not in JOB_FINAL for k in self.store.children(job_id))
 
     def tasks_for(self, run_id: int) -> list[int]:
         return [j for j, r in self.task_run.items() if r == run_id]
@@ -417,6 +429,14 @@ class Engine:
             # Mother ended her turn after writing the plan or asking a question: wait for the user, then
             # resume her
             self.store.update_job(job.id, status="queued", cost_usd=cost, session_id=sid or job.session_id)
+            return
+
+        if out.kind == "done" and self.store.pending_children(job.id):
+            # the agent ended its turn although a child is still working or its report never reached
+            # it (a cut-off delegate call): wait for the child, then resume with the report
+            self.store.update_job(job.id, status="waiting", cost_usd=cost, session_id=sid or job.session_id)
+            names = ", ".join(project.alias(k.agent) for k in self.store.pending_children(job.id))
+            self._log(run, job, "info", f"{project.alias(job.agent)} will continue with the report of {names}")
             return
 
         if out.kind == "done":

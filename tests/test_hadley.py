@@ -282,6 +282,62 @@ async def test_recovery_after_restart(env):
     assert store.get_job(child.id).delivered == 1
 
 
+async def test_delegate_calls_never_time_out(env):
+    store, run = make_run(env, "solo")
+    await drive(store, run.id)
+    assert calls(env)[0]["timeouts"] == [str(2**31 - 1), "0"]
+
+
+async def test_mother_ending_her_turn_waits_for_the_child(env):
+    """A delegate call cut off on the client side: Mother ends her turn, gets the report later."""
+    store, run = make_run(env, "ABANDON coder SLEEP slow work\nRELEASE")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    mother = [c for c in calls(env) if c["agent"] == "mother"]
+    assert len(mother) == 2 and mother[1]["resumed"]
+    assert "did not reach you" in mother[1]["prompt"] and "coder done: SLEEP slow work" in mother[1]["prompt"]
+    coder = store.jobs_for_run(run.id)[1]
+    assert coder.status == "done" and coder.delivered == 1
+    assert any("continue with the report of" in e.text for e in store.events(run.id))
+
+
+async def test_second_delegate_is_refused_while_the_first_runs(env):
+    store, run = make_run(env, "ABANDON coder SLEEP slow work\nDELEGATE coder again\nRELEASE")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert len(store.jobs_for_run(run.id)) == 2  # refused: no duplicate job
+    mother = [c for c in calls(env) if c["agent"] == "mother"]
+    assert len(mother) == 2 and "coder done: SLEEP slow work" in mother[1]["prompt"]
+
+
+async def test_late_report_comes_with_the_next_tool_call(env):
+    store, run = make_run(env, "ABANDON coder SLEEP slow work\nRELEASE\nAWAIT_RELEASED\nDELEGATE coder second")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    first = [c for c in calls(env) if c["agent"] == "mother"]
+    assert len(first) == 1  # nothing left to deliver after her turn
+    assert "coder done: SLEEP slow work" in r.result and "coder done: second" in r.result
+    assert all(j.delivered for j in store.jobs_for_run(run.id)[1:])
+
+
+async def test_queued_parent_waits_for_its_unfinished_child(env):
+    """After a usage-limit pause Mother is queued while her delegate is too: the child goes first."""
+    store, run = make_run(env, "lead task")
+    root = store.jobs_for_run(run.id)[0]
+    (env / "fake").mkdir(exist_ok=True)
+    (env / "fake" / "sess-3.task").write_text("lead task")
+    store.update_job(root.id, status="waiting", session_id="sess-3")
+    store.create_child_job(store.get_job(root.id), "coder", "review it")
+    store.update_job(root.id, status="queued")
+    store.update_run(run.id, status="running")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert [c["agent"] for c in calls(env)] == ["coder", "mother"]
+    assert "coder done: review it" in calls(env)[-1]["prompt"]
+
+
 async def test_running_orphan_is_resumed(env):
     store, run = make_run(env, "solo")
     root = store.jobs_for_run(run.id)[0]

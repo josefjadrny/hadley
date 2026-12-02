@@ -5,6 +5,10 @@ It speaks the same stream-json output and really calls the Hadley delegate
 tool over MCP. Behaviour is driven by the task text:
 
   DELEGATE <agent> <task...>   call delegate (one line per call)
+  ABANDON <agent> <task...>    call delegate but give up on it after 0.5 s (like a tool timeout)
+  RELEASE                      let a waiting SLEEP agent finish
+  AWAIT_RELEASED               wait until that agent has finished
+  SLEEP ...                    (task prefix) wait for RELEASE before answering
   PLAN <text>                  call plan_write with <text> (`|` becomes a newline)
   ASK <question>               call ask_user with <question>
   LIMIT_ONCE ...               (task prefix) first attempt hits a usage limit
@@ -33,7 +37,7 @@ def arg(name):
     return a[a.index(name) + 1] if name in a else None
 
 
-async def call_tool(mcp_config: dict, tool: str, args: dict) -> str:
+async def call_tool(mcp_config: dict, tool: str, args: dict, timeout: float | None = None) -> str:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -41,6 +45,14 @@ async def call_tool(mcp_config: dict, tool: str, args: dict) -> str:
     params = StdioServerParameters(command=srv["command"], args=srv["args"], env={**os.environ, **srv.get("env", {})})
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
+        if timeout is not None:
+            from datetime import timedelta
+
+            try:
+                await s.call_tool(tool, args, read_timeout_seconds=timedelta(seconds=timeout))
+            except Exception:
+                return "call abandoned"
+            return "call returned"
         res = await s.call_tool(tool, args)
         return "".join(getattr(c, "text", "") for c in res.content)
 
@@ -97,6 +109,7 @@ def main():
             "mcp_configs": servers,
             "strict_mcp": "--strict-mcp-config" in sys.argv,
             "allowed": arg("--allowedTools") or "",
+            "timeouts": [os.environ.get("MCP_TOOL_TIMEOUT"), os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")],
         }
         fh.write(json.dumps(record) + "\n")
 
@@ -155,6 +168,12 @@ def main():
         )
         sys.exit(1)
 
+    if task.startswith("SLEEP") and not resumed:
+        deadline = time.time() + 30
+        while not (STATE / "release").exists() and time.time() < deadline:
+            time.sleep(0.1)
+        (STATE / "released").write_text("1")
+
     reports = []
     mcp_cfg = arg("--mcp-config")
     allowed = arg("--allowedTools") or ""
@@ -174,6 +193,17 @@ def main():
                 continue
             reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "ask_user", {"question": line[4:]})))
             break  # like Mother: end the turn and wait for the answer
+        if line == "RELEASE":
+            (STATE / "release").write_text("1")
+        if line == "AWAIT_RELEASED":
+            deadline = time.time() + 30
+            while not (STATE / "released").exists() and time.time() < deadline:
+                time.sleep(0.1)
+            time.sleep(2)  # the engine records the job as done once its process exits
+        if line.startswith("ABANDON "):
+            _, callee, sub = line.split(" ", 2)
+            args = {"agent": callee, "task": sub}
+            reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "delegate", args, timeout=0.5)))
         if line.startswith("DELEGATE "):
             _, callee, sub = line.split(" ", 2)
             out(

@@ -37,6 +37,41 @@ def finish_wait(store: Store, parent_id: int) -> None:
         store.update_job(parent_id, status="running")
 
 
+# Children whose delegate call is still waiting in this process (one `mcp-serve` per agent
+# session), mapped to whether the caller has given up on that call. Claude Code may abandon a
+# tool call (a timeout) without telling the server; the agent then goes on and calls another
+# tool. A call that is still waiting when another call arrives counts as abandoned, so its
+# report is not marked delivered: Hadley hands it over later (see `late_reports`).
+_waiting: dict[int, bool] = {}
+
+
+def _abandon_waiting() -> None:
+    for child_id in _waiting:
+        _waiting[child_id] = True
+
+
+def late_reports(store: Store, caller_job_id: int) -> str:
+    """Reports of the caller's finished children that never reached it; marks them delivered."""
+    caller = store.get_job(caller_job_id)
+    if caller is None:
+        return ""
+    run = store.get_run(caller.run_id)
+    project = parse_project(run.config)
+    notes = []
+    for k in store.pending_children(caller_job_id):
+        if k.status not in JOB_FINAL or (k.id in _waiting and not _waiting[k.id]):
+            continue
+        store.update_job(k.id, delivered=1)
+        report = k.result and prompts.clip_report(k.result, project.limits.max_report_chars)
+        notes.append(prompts.resume_after_child(project.label(k.agent), k.status, report, k.error))
+    return "\n\n---\n\n".join(notes)
+
+
+def _with_late(store: Store, job_id: int, text: str) -> str:
+    late = late_reports(store, job_id)
+    return f"{late}\n\n---\n\n{text}" if late else text
+
+
 def _caller(store: Store, job_id: int) -> tuple[Job, Run] | None:
     job = store.get_job(job_id)
     if job is None:
@@ -71,18 +106,33 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
         return f"ERROR: this run reached its limit of {project.limits.max_jobs} agent invocations."
     if not task.strip():
         return "ERROR: task is empty."
+    busy = [k for k in store.children(caller.id) if k.status not in JOB_FINAL]
+    if busy:
+        k = busy[0]
+        return (
+            f"ERROR: {project.label(k.agent)} is still working on #{k.id}, and only one agent works at a "
+            "time. Do not hand the same work out again. End your turn: Hadley resumes you with its "
+            "report when it finishes."
+        )
 
     child = store.create_child_job(caller, agent, task)
     brief = " ".join(task.split())
     brief = brief if len(brief) <= 140 else brief[:139] + "…"
     store.add_event(run.id, caller.id, "delegate", f"→ {project.label(agent)} #{child.id}: {brief}")
 
-    while True:
-        await asyncio.sleep(POLL_SECONDS)
-        child = store.get_job(child.id)
-        if child.status in JOB_FINAL:
-            break
+    _waiting[child.id] = False
+    try:
+        while True:
+            await asyncio.sleep(POLL_SECONDS)
+            child = store.get_job(child.id)
+            if child.status in JOB_FINAL:
+                break
+    finally:
+        abandoned = _waiting.pop(child.id, False)
 
+    if abandoned:
+        # the caller went on without this call: its report reaches the caller another way
+        return f"(this call was abandoned; {project.label(agent)}'s report is handed over separately)"
     store.update_job(child.id, delivered=1)
     finish_wait(store, caller.id)
     if child.status == "done":
@@ -191,13 +241,17 @@ def serve(job_id: int) -> None:
             )
         )
         async def delegate(agent: str, task: str) -> str:
-            return await delegate_impl(store, job_id, agent, task)
+            _abandon_waiting()
+            late = late_reports(store, job_id)
+            out = await delegate_impl(store, job_id, agent, task)
+            return f"{late}\n\n---\n\n{out}" if late else out
 
     if job.parent_id is None:
 
         @mcp.tool(description="Read your current plan (Markdown).")
         async def plan_read() -> str:
-            return plan_read_impl(store, job_id)
+            _abandon_waiting()
+            return _with_late(store, job_id, plan_read_impl(store, job_id))
 
         @mcp.tool(
             description=(
@@ -207,7 +261,8 @@ def serve(job_id: int) -> None:
             )
         )
         async def plan_write(plan: str) -> str:
-            return plan_write_impl(store, job_id, plan)
+            _abandon_waiting()
+            return _with_late(store, job_id, plan_write_impl(store, job_id, plan))
 
         if project.interactive:
 
@@ -219,6 +274,7 @@ def serve(job_id: int) -> None:
                 )
             )
             async def ask_user(question: str) -> str:
-                return ask_user_impl(store, job_id, question)
+                _abandon_waiting()
+                return _with_late(store, job_id, ask_user_impl(store, job_id, question))
 
     mcp.run("stdio")
