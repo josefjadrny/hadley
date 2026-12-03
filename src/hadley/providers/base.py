@@ -32,6 +32,7 @@ class AgentSpec:
     inherit_mcp: bool = False  # also load the user's own MCP servers and connectors
     protected_dirs: list[Path] = field(default_factory=list)  # file tools are denied here (.hadley/)
     env: dict[str, str] = field(default_factory=dict)
+    unset_env: list[str] = field(default_factory=list)  # hidden from the agent (e.g. an API key on a subscription)
 
 
 @dataclass

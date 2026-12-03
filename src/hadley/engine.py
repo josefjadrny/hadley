@@ -23,11 +23,13 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import paths, project_files, prompts
+from . import apikey, paths, project_files, prompts
 from .config import Project, Skill, mcp_launch_config, parse_project
 from .mcp_server import NOT_READY, TEAM_REASON, tools_for
 from .providers import AgentSpec, Outcome, get_provider
 from .store import JOB_FINAL, Job, Run, Store
+
+API_RATE_LIMIT_WAIT = 120  # seconds before an agent on an API key tries again after a rate limit
 
 Echo = Callable[[Run, Job | None, str, str], None]
 
@@ -328,6 +330,9 @@ class Engine:
                 "env": {"HADLEY_HOME": str(paths.home())},
             }
         environ = paths.mcp_environ()
+        auth_set, auth_unset, problem = apikey.auth_env(agent.auth, environ)
+        if problem:
+            raise ValueError(problem)
         own_servers = {name: mcp_launch_config(name, project.mcp_servers[name], environ) for name in agent.mcp}
         return AgentSpec(
             name=job.agent,
@@ -341,7 +346,8 @@ class Engine:
             mcp_servers=own_servers,
             inherit_mcp=agent.inherit_mcp,
             protected_dirs=[hadley_dir],
-            env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)},
+            env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id), **auth_set},
+            unset_env=auth_unset,
         )
 
     def _notes_for_mother(self, run: Run) -> list[str]:
@@ -372,6 +378,14 @@ class Engine:
         notes = self._notes_for_mother(run) if job.parent_id is None else []
         run = self.store.get_run(run.id)
         project = parse_project(run.config)
+        agent = project.agents.get(job.agent)
+        problem = apikey.auth_env(agent.auth)[2] if agent else None
+        if problem:
+            # nothing is lost: the job waits until the user sets a key and resumes
+            self.store.update_job(job.id, status="queued")
+            self.store.update_run(run.id, status="paused", paused_until=None, pause_reason="no API key")
+            self._log(run, job, "error", f"{problem}, then `hadley resume {run.id}`")
+            return
         try:
             spec = self._spec(run, project, job)
             provider = get_provider(spec.agent.provider)
@@ -455,7 +469,10 @@ class Engine:
             return
 
         if out.kind == "limit" and project.limits.on_usage_limit == "pause":
-            until = (out.reset_at + self.limit_grace) if out.reset_at else now + project.limits.limit_retry_minutes * 60
+            on_api = project.agents[job.agent].auth == "api_key" if job.agent in project.agents else False
+            # an API key has no usage window, only short rate limits (Claude Code already retried them)
+            wait = API_RATE_LIMIT_WAIT if on_api else project.limits.limit_retry_minutes * 60
+            until = (out.reset_at + self.limit_grace) if out.reset_at else now + wait
             self.store.update_job(
                 job.id,
                 status="queued",
@@ -464,7 +481,8 @@ class Engine:
                 session_id=sid,
                 attempts=max(0, job.attempts - 1),
             )
-            self.store.update_run(run.id, status="paused", paused_until=until, pause_reason="usage limit")
+            reason = "API rate limit" if on_api else "usage limit"
+            self.store.update_run(run.id, status="paused", paused_until=until, pause_reason=reason)
             self._log(run, job, "limit", self._pause_text(self.store.get_run(run.id)))
             return
 

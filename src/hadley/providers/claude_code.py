@@ -38,6 +38,8 @@ _CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _EPOCH_RE = re.compile(r"\|(\d{10})\b")
+# An API key whose account has no credit left: retrying cannot help.
+_CREDIT_RE = re.compile(r"(credit balance is too low|insufficient (credit|funds)|billing)", re.IGNORECASE)
 _AUTH_RE = re.compile(r"(not logged in|please run /login|invalid api key|authentication)", re.IGNORECASE)
 
 
@@ -145,7 +147,8 @@ class ClaudeCodeProvider:
                 await r
 
         cmd = self.build_command(spec, session_id=session_id, resume=resume)
-        env = {**os.environ, **spec.env, **MCP_TIMEOUT_ENV}
+        env = {k: v for k, v in os.environ.items() if k not in spec.unset_env}
+        env.update({**spec.env, **MCP_TIMEOUT_ENV})
         spec.workdir.mkdir(parents=True, exist_ok=True)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -275,6 +278,12 @@ class ClaudeCodeProvider:
             if reset is None and (m := _EPOCH_RE.search(blob)):
                 reset = float(m.group(1))
             return Outcome("limit", session_id=sid, error=_short(blob.strip(), 400), reset_at=reset, cost_usd=cost)
+        if _CREDIT_RE.search(blob):
+            msg = (
+                "The Anthropic API account has no credit left. Add credit at https://console.anthropic.com "
+                "(Billing), then `hadley resume`."
+            )
+            return Outcome("error", session_id=sid, error=msg, cost_usd=cost)
         if _AUTH_RE.search(blob):
             msg = "Claude Code is not signed in. Run `claude` once and log in, then resume."
             return Outcome("error", session_id=sid, error=msg, cost_usd=cost)

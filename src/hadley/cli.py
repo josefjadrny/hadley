@@ -13,8 +13,9 @@ from pathlib import Path
 
 import typer
 
-from . import __version__, paths, project_files, prompts
+from . import __version__, apikey, paths, project_files, prompts
 from .config import (
+    AUTH_CHOICES,
     BASE_TEMPLATE,
     GOAL_PLACEHOLDER,
     HADLEY_DIR,
@@ -299,6 +300,96 @@ def _print_summary(run: Run) -> None:
 # ---- project commands ------------------------------------------------------
 
 
+def _ask_secret(text: str) -> str:
+    """Ask for a secret without echoing it."""
+    import getpass
+
+    try:
+        return getpass.getpass(f"{text}: ").strip()
+    except EOFError:
+        return ""
+    except KeyboardInterrupt:
+        typer.echo()
+        raise typer.Abort() from None
+
+
+def _choose_auth() -> str:
+    """Ask how this project's agents sign in."""
+    typer.echo()
+    typer.secho("How should the agents sign in to Claude?", bold=True)
+    typer.echo("  1  Claude subscription  your `claude` login; usage counts against your plan's limits")
+    typer.echo("  2  Anthropic API key    paid per token; no 5-hour windows, better for heavy or unattended use")
+    while True:
+        answer = _ask("Choose 1 or 2 [1]").lower()
+        if answer in ("", "1", "s", "subscription"):
+            return "subscription"
+        if answer in ("2", "a", "api", "api_key", "api key"):
+            return "api_key"
+
+
+def _setup_api_key(replace: bool = False) -> bool:
+    """Make sure an API key is available, asking for one if needed. True when one is set."""
+    key, source = apikey.current_key()
+    if key and not replace:
+        typer.echo(f"Using the API key {apikey.mask(key)} from {source}.")
+        if source == "environment":
+            typer.echo("  (The background service does not see your shell: store it with `hadley api-key` too.)")
+        return True
+    typer.echo("Create a key at https://console.anthropic.com/settings/keys (it starts with sk-ant-).")
+    typer.echo(f"It is kept in {paths.env_file()}, readable by you only, and never in the project file.")
+    while True:
+        key = _ask_secret("Paste your API key (input is hidden; Enter to skip)")
+        if not key:
+            typer.secho("No key set. Set one later with `hadley api-key`; runs pause until then.", fg="yellow")
+            return False
+        ok, msg = apikey.check_key(key)
+        if ok is False:
+            typer.secho(f"✗ {msg}. Try again.", fg=typer.colors.RED)
+            continue
+        if ok is None:
+            typer.secho(f"! {msg}; storing it anyway.", fg=typer.colors.YELLOW)
+        apikey.save_key(key)
+        typer.secho(f"✓ API key {apikey.mask(key)} stored", fg=typer.colors.GREEN)
+        return True
+
+
+def _auth_problems(p) -> list[str]:
+    environ = paths.mcp_environ()
+    modes = {a.auth for a in p.agents.values()}
+    return [problem for mode in sorted(m for m in modes if m) if (problem := apikey.auth_env(mode, environ)[2])]
+
+
+def _auth_summary(p) -> str:
+    modes = sorted({a.auth or "environment" for a in p.agents.values()})
+    names = {"subscription": "Claude subscription", "api_key": "Anthropic API key", "environment": "not set"}
+    return " + ".join(names[m] for m in modes)
+
+
+@app.command("api-key")
+def api_key(
+    remove: bool = typer.Option(False, "--remove", help="Delete the stored key."),
+    show: bool = typer.Option(False, "--show", help="Only show which key is set (masked) and check it."),
+):
+    """Set, check or remove the Anthropic API key used by projects with `auth: api_key`."""
+    if remove:
+        typer.echo("API key removed." if apikey.remove_key() else "No key was stored.")
+        if os.environ.get(apikey.API_KEY_VAR):
+            typer.echo("ANTHROPIC_API_KEY is still set in your environment.")
+        return
+    key, source = apikey.current_key()
+    if show or not _interactive():
+        if not key:
+            typer.echo("No API key is set. Run `hadley api-key` in a terminal to set one.")
+            raise typer.Exit(0 if show else 1)
+        ok, msg = apikey.check_key(key)
+        mark, color = {True: ("✓", "green"), False: ("✗", "red"), None: ("!", "yellow")}[ok]
+        typer.secho(f"{mark} {apikey.mask(key)} from {source}: {msg}", fg=color)
+        return
+    if key:
+        typer.echo(f"Current key: {apikey.mask(key)} from {source}.")
+    _setup_api_key(replace=True)
+
+
 @app.command()
 def init(
     directory: Path = typer.Argument(Path("."), help="Project folder (default: the current folder)."),
@@ -316,10 +407,18 @@ def init(
         None, "--plan", help="Your own plan (a Markdown file). It counts as approved; Mother carries it out."
     ),
     no_input: bool = typer.Option(False, "--no-input", help="Don't ask anything; just create the file."),
+    auth: str | None = typer.Option(
+        None,
+        "--auth",
+        help="How agents sign in: subscription (your Claude login) or api_key (paid per use). "
+        "Asked for if left out; without a terminal: subscription.",
+    ),
 ):
     """Create .hadley/hadley.yaml in a project folder and hand Mother the task."""
     if template is not None and template not in TEMPLATES:
         _err(f"unknown template '{template}' (choose from: {', '.join(TEMPLATES)})")
+    if auth is not None and auth not in AUTH_CHOICES:
+        _err(f"unknown --auth '{auth}' (choose from: {', '.join(AUTH_CHOICES)})")
     directory = directory.expanduser().resolve()
     hd = directory / HADLEY_DIR
     existing = project_files.describe_existing(directory)
@@ -350,13 +449,17 @@ def init(
             typer.secho(f"no such file: {given}", fg=typer.colors.RED)
     if plan_file is not None and not goal:
         goal = PLAN_GOAL
+    if auth is None:
+        auth = _choose_auth() if ask else "subscription"
+    if auth == "api_key" and ask:
+        _setup_api_key()
     # asked in a terminal: you see Mother's plan and approve it with Enter before work starts
     approval = True if ask and plan_file is None else None
 
     directory.mkdir(parents=True, exist_ok=True)
     project_name = name or directory.name
     base = (TEMPLATES[template] if template else BASE_TEMPLATE).format(name=project_name)
-    text = fill_template(base, goal=goal, plan_approval=approval)
+    text = fill_template(base, goal=goal, plan_approval=approval, auth=auth)
     f = project_files.init_project(directory, text, wipe=True)
     if plan_file is not None:
         project_files.write_plan(f.parent, plan_file.expanduser().read_text())
@@ -518,8 +621,11 @@ def validate(path: Path | None = typer.Argument(None, help="Project folder (defa
         typer.echo("  " + line)
     for w in p.warnings():
         typer.secho(f"warning: {w}", fg=typer.colors.YELLOW)
+    typer.echo(f"sign-in: {_auth_summary(p)}")
     for problem in _mcp_env_problems(p):
         typer.secho(f"✗ {problem} (set it, or add it to {paths.env_file()})", fg=typer.colors.RED)
+    for problem in _auth_problems(p):
+        typer.secho(f"✗ {problem}", fg=typer.colors.RED)
     providers = {a.provider for a in p.agents.values()}
     for name in sorted(providers):
         try:
@@ -569,6 +675,12 @@ def run(
     problems = _mcp_env_problems(p)
     if problems:
         _err("; ".join(problems) + f". Set them, or add them to {paths.env_file()}.")
+    for problem in _auth_problems(p):
+        if _interactive() and "api-key" in problem:
+            typer.secho(f"! {problem}", fg=typer.colors.YELLOW)
+            if _setup_api_key():
+                continue
+        _err(problem)
     store = _store()
     busy = [x for x in store.list_runs(active_only=True, limit=1000) if Path(x.workdir) == lp.workdir]
     if busy:
@@ -664,7 +776,8 @@ def status(
         typer.echo(line)
     cost = sum(j.cost_usd for j in store.jobs_for_run(r.id))
     if cost:
-        typer.echo(f"\nAPI-equivalent cost: ${cost:.2f}")
+        on_api = all(a.get("auth") == "api_key" for a in r.config.get("agents", {}).values())
+        typer.echo(f"\n{'cost (billed to your API key)' if on_api else 'API-equivalent cost'}: ${cost:.2f}")
 
 
 def job_tree_lines(jobs: list[Job], label=lambda name: name) -> list[str]:
@@ -746,6 +859,9 @@ def resume(
         if not _prompt_answer(store, r):
             typer.echo("Nothing changed. The run waits for your answer.")
             raise typer.Exit(0)
+    for problem in _auth_problems(parse_project(r.config)):
+        if not (_interactive() and _setup_api_key()):
+            _err(problem)
     if r.plan_state == "pending":
         _approve_plan(store, r)
         r = store.get_run(r.id)
@@ -900,6 +1016,8 @@ def doctor():
     ok, msg = get_provider("claude-code").check()
     typer.secho(("✓ " if ok else "✗ ") + msg, fg=typer.colors.GREEN if ok else typer.colors.RED)
     typer.echo(f"✓ state directory: {paths.home()}")
+    key, source = apikey.current_key()
+    typer.echo(f"· API key: {apikey.mask(key)} from {source}" if key else "· API key: none (`hadley api-key` sets one)")
     typer.echo("✓ service is running" if daemon_running() else "· service is not running")
     typer.echo(f"· python {sys.version.split()[0]}, hadley {__version__}")
 

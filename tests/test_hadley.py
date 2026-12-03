@@ -819,7 +819,7 @@ def test_init_asks_for_the_task_and_starts(env, monkeypatch):
 
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     d = env / "proj"
-    res = _cli(["init", str(d)], env, monkeypatch, input="solo task from init\n\n")
+    res = _cli(["init", str(d)], env, monkeypatch, input="solo task from init\n\n1\n")
     assert res.exit_code == 0, res.output
     p = parse_project(__import__("yaml").safe_load((d / ".hadley" / "hadley.yaml").read_text()))
     assert p.goal.strip() == "solo task from init" and p.plan_approval and not p.has_team
@@ -835,8 +835,8 @@ def test_init_with_own_plan(env, monkeypatch):
     mine.write_text("- [ ] step one\n- [ ] step two\n")
     d = env / "proj"
     res = _cli(
-        ["init", str(d)], env, monkeypatch, input=f"\n{mine}\n2\ny\n"
-    )  # no task, my plan, team: Mother specifies, accept
+        ["init", str(d)], env, monkeypatch, input=f"\n{mine}\n1\n2\ny\n"
+    )  # no task, my plan, sign-in: subscription, team: Mother specifies, accept
     assert res.exit_code == 0, res.output
     r = Store().list_runs(limit=1)[0]
     assert (d / ".hadley" / "runs" / str(r.id) / "plan.md").read_text().startswith("- [ ] step one")
@@ -967,9 +967,157 @@ def test_team_step_i_specify_the_team(env, monkeypatch):
     mine = env / "plan.md"
     mine.write_text("- [ ] build\n")
     d = env / "proj"
-    # task, my plan, team: Enter = I'll specify (editor), then accept the team shown
-    res = _cli(["init", str(d)], env, monkeypatch, input=f"make it\n{mine}\n\ny\n")
+    # task, my plan, sign-in: subscription, team: Enter = I'll specify (editor), then accept the team shown
+    res = _cli(["init", str(d)], env, monkeypatch, input=f"make it\n{mine}\n1\n\ny\n")
     assert res.exit_code == 0, res.output
     assert "This team will carry out the plan" in res.output and "coder" in res.output
     r = Store().list_runs(limit=1)[0]
     assert r.status == "done" and parse_project(r.config).has_team
+
+
+# ---- sign-in: subscription or API key ----------------------------------------------
+
+
+def test_api_key_is_stored_privately_and_masked(env, monkeypatch):
+    import os
+
+    from hadley import apikey, paths
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert apikey.current_key() == (None, "")
+    paths.env_file().write_text("FAKE_TOKEN=keep\n")
+    apikey.save_key("sk-ant-api03-first-0000")
+    apikey.save_key("sk-ant-api03-second-1234")
+    f = paths.env_file()
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    assert f.read_text().count("ANTHROPIC_API_KEY=") == 1 and "FAKE_TOKEN=keep" in f.read_text()
+    assert apikey.stored_key() == "sk-ant-api03-second-1234"
+    assert apikey.mask("sk-ant-api03-second-1234") == "sk-ant-…1234"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-shell-9999")
+    assert apikey.current_key()[1] == "environment"  # the real environment wins
+    assert apikey.remove_key() and apikey.stored_key() is None and "FAKE_TOKEN=keep" in f.read_text()
+    with pytest.raises(ValueError):
+        apikey.save_key("  ")
+
+
+def test_auth_env_per_mode(env, monkeypatch):
+    from hadley.apikey import auth_env
+
+    assert auth_env(None, {}) == ({}, [], None)
+    set_, unset, problem = auth_env("subscription", {"ANTHROPIC_API_KEY": "k"})
+    assert set_ == {} and "ANTHROPIC_API_KEY" in unset and "ANTHROPIC_AUTH_TOKEN" in unset and problem is None
+    assert auth_env("api_key", {"ANTHROPIC_API_KEY": "k"}) == (
+        {"ANTHROPIC_API_KEY": "k"},
+        ["ANTHROPIC_AUTH_TOKEN"],
+        None,
+    )
+    assert "hadley api-key" in auth_env("api_key", {})[2]
+
+
+def test_check_key_reports_refusal_and_offline(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from hadley.apikey import check_key
+
+    def refuse(req, timeout):
+        body = io.BytesIO(b'{"error": {"message": "invalid x-api-key"}}')
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    assert check_key("sk-bad") == (False, "invalid x-api-key")
+
+    def offline(req, timeout):
+        raise urllib.error.URLError("no network")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    ok, msg = check_key("sk-any")
+    assert ok is None and "no network" in msg
+
+
+async def test_subscription_hides_a_key_from_the_agents(env, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
+    store, run = make_run(env, "DELEGATE coder write", defaults={"auth": "subscription"})
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert all(c["api_key"] is None and c["auth_token"] is None for c in calls(env))
+
+
+async def test_api_key_mode_passes_the_stored_key(env, monkeypatch):
+    from hadley import apikey
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")  # would win over the key in Claude Code
+    apikey.save_key("sk-ant-stored-5678")
+    store, run = make_run(env, "DELEGATE coder write", defaults={"auth": "api_key"})
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert all(c["api_key"] == "sk-ant-stored-5678" and c["auth_token"] is None for c in calls(env))
+
+
+async def test_api_key_mode_without_a_key_pauses_the_run(env, monkeypatch):
+    from hadley import apikey
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    store, run = make_run(env, "DELEGATE coder write", defaults={"auth": "api_key"})
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.pause_reason == "no API key"
+    assert store.jobs_for_run(run.id)[0].status == "queued" and not calls(env)
+    apikey.save_key("sk-ant-late-0001")
+    store.update_run(run.id, status="running", pause_reason=None)
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+
+
+def test_credit_exhausted_is_a_clear_error():
+    o = ClaudeCodeProvider._outcome(
+        {"type": "result", "is_error": True, "result": "Credit balance is too low"}, "s", 1, "", False, None
+    )
+    assert o.kind == "error" and "console.anthropic.com" in o.error
+
+
+def test_init_writes_the_chosen_sign_in(env, monkeypatch):
+    import yaml
+
+    proj = env / "paid"
+    res = _cli(["init", str(proj), "--auth", "api_key"], env, monkeypatch)
+    assert res.exit_code == 0, res.output
+    data = yaml.safe_load((proj / ".hadley" / "hadley.yaml").read_text())
+    assert data["defaults"]["auth"] == "api_key"
+    assert all(a.auth == "api_key" for a in parse_project(data).agents.values())
+    assert "sk-" not in (proj / ".hadley" / "hadley.yaml").read_text()
+
+    res = _cli(["init", str(env / "free")], env, monkeypatch)  # no terminal: subscription
+    assert yaml.safe_load((env / "free" / ".hadley" / "hadley.yaml").read_text())["defaults"]["auth"] == "subscription"
+    res = _cli(["init", str(env / "bad"), "--auth", "free"], env, monkeypatch)
+    assert res.exit_code == 1 and "unknown --auth" in res.output
+
+
+def test_run_refuses_api_key_mode_without_a_key(env, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    proj = env / "paid"
+    _cli(["init", str(proj), "--auth", "api_key", "--goal", "do it", "-t", "coding"], env, monkeypatch)
+    res = _cli(["run", str(proj), "-d"], env, monkeypatch)
+    assert res.exit_code == 1 and "hadley api-key" in res.output
+
+
+def test_init_asks_how_to_sign_in_and_takes_a_key(env, monkeypatch):
+    import yaml
+
+    import hadley.cli as cli
+    from hadley import apikey
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(apikey, "check_key", lambda key: (key.endswith("good"), "checked"))
+    keys = iter(["sk-ant-bad", "sk-ant-api03-very-good"])
+    monkeypatch.setattr(cli, "_ask_secret", lambda text: next(keys))
+    d = env / "proj"
+    res = _cli(["init", str(d)], env, monkeypatch, input="\n\n2\n")  # no task, no plan, sign-in: API key
+    assert res.exit_code == 0, res.output
+    assert "Try again" in res.output and "sk-ant-…good" in res.output
+    assert apikey.stored_key() == "sk-ant-api03-very-good"
+    assert yaml.safe_load((d / ".hadley" / "hadley.yaml").read_text())["defaults"]["auth"] == "api_key"

@@ -19,6 +19,10 @@ HADLEY_DIR = ".hadley"  # everything Hadley keeps in a project lives in this fol
 DEFAULT_FILENAME = "hadley.yaml"  # inside HADLEY_DIR
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# How agents sign in. subscription: your Claude login (any API key in the environment is hidden
+# from them, so nothing is billed by accident). api_key: ANTHROPIC_API_KEY, paid per use.
+Auth = Literal["subscription", "api_key"]
+AUTH_CHOICES: tuple[str, ...] = ("subscription", "api_key")
 PermissionMode = Literal["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
 
 
@@ -115,6 +119,11 @@ class Agent(_Strict):
         default=None, description="Extra instructions appended to the agent's system prompt."
     )
     provider: str = "claude-code"
+    auth: Auth | None = Field(
+        default=None,
+        description="subscription (your Claude login) or api_key (ANTHROPIC_API_KEY, paid per use). "
+        "Unset: whatever the environment provides.",
+    )
     model: str | None = Field(default=None, description="Model alias or full id, e.g. opus, sonnet.")
     effort: Effort | None = None
     context_window: Literal["auto"] | int | None = Field(
@@ -443,6 +452,9 @@ root: mother           # Mother: the agent that receives the task
 
 defaults:
   provider: claude-code
+  # How agents sign in. subscription: your Claude login. api_key: an Anthropic API
+  # key, paid per use (set it with `hadley api-key`; it is never stored in this file).
+  auth: subscription
   # Unattended agents cannot answer permission prompts. bypassPermissions lets
   # them run any command as your user: run Hadley in a VM/container you trust.
   permission_mode: bypassPermissions
@@ -465,8 +477,14 @@ limits:
 )
 
 
-def fill_template(text: str, *, goal: str | None = None, plan_approval: bool | None = None) -> str:
-    """Put the goal and the plan_approval choice into a project file made from a template."""
+def fill_template(
+    text: str, *, goal: str | None = None, plan_approval: bool | None = None, auth: str | None = None
+) -> str:
+    """Put the goal, the plan_approval choice and the sign-in mode into a project file made from a template."""
+    if auth is not None:
+        if auth not in AUTH_CHOICES:
+            raise ValueError(f"auth must be one of: {', '.join(AUTH_CHOICES)}")
+        text = text.replace("  auth: subscription\n", f"  auth: {auth}\n", 1)
     if goal and goal.strip():
         block = "\n".join(("  " + line) if line.strip() else "" for line in goal.strip().splitlines())
         marker = "goal: |\n  " + GOAL_PLACEHOLDER

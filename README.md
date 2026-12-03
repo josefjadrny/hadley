@@ -121,6 +121,21 @@ uv tool install --editable .      # follows the checkout: `git pull` is all you 
 
 </details>
 
+### Subscription or API key
+
+`hadley init` asks how the agents of a new project sign in, and writes the answer as
+`auth:` under `defaults:` (an agent can override it):
+
+| `auth:` | Who pays | Limits | Notes |
+| --- | --- | --- | --- |
+| `subscription` | your Claude plan | the plan's usage windows; Hadley pauses until they reopen | any `ANTHROPIC_API_KEY` in your shell is hidden from the agents |
+| `api_key` | your Anthropic API account, per token | short rate limits; Hadley retries after 2 minutes | set the key with `hadley api-key`; the cost shown is what you pay. Claude Code turns off claude.ai connectors while a key is in use |
+
+Switching a project between the two keeps every agent's conversation (sessions are stored
+on your disk, not in the account). The first turn after a switch is usually slower and dearer, because
+the prompt cache is not shared between a subscription and an API key. If a run on `api_key`
+finds no key, it pauses; `hadley api-key` and then `hadley resume` continue it.
+
 ## Quick start
 
 Run Hadley inside the folder you want the agents to work on: an existing repo or a new folder.
@@ -241,6 +256,7 @@ can always pass a run number explicitly.
 | `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), job tree, plan and log. Enter on an agent filters the log |
 | `hadley service install\|uninstall\|status` | Manage the background service |
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
+| `hadley api-key [--show\|--remove]` | Set, check or remove the API key for projects with `auth: api_key` |
 | `hadley doctor` | Check the setup |
 | `hadley version` | Print the version |
 
@@ -408,9 +424,13 @@ Notes:
 
 Hadley is a local tool. You run it on your own machine, with your own account.
 
-- **It never touches your credentials.** Hadley runs the unmodified `claude` binary, which signs
-  in through Anthropic's own flow (your Claude subscription or `ANTHROPIC_API_KEY`). Hadley does
-  not read, store or forward tokens, and there is no hosted version.
+- **Your login stays with Claude Code.** Hadley runs the unmodified `claude` binary, which signs
+  in through Anthropic's own flow. With `auth: subscription`, Hadley never sees your login, and
+  hides any `ANTHROPIC_API_KEY` from the agents so nothing is billed by accident.
+- **An API key, if you choose one, stays on your machine.** With `auth: api_key`, Hadley keeps the
+  key in its env file (permissions 0600), never in the project file, and hands it only to the
+  `claude` processes it starts. `hadley api-key` checks it once against Anthropic's model list.
+  There is no hosted version.
 - **Your provider's terms apply.** Anthropic's
   [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page
   says subscription usage limits "assume ordinary, individual usage". For heavy or continuous
