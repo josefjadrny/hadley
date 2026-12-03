@@ -47,6 +47,33 @@ def _short(value, n: int = 160) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _context_report(message: dict) -> str | None:
+    """A `usage` event for one assistant message: how full the context is now.
+
+    Everything the model read (fresh, cached and cache-written input) plus what it
+    wrote is in the context of the next turn.
+    """
+    u = message.get("usage")
+    if not isinstance(u, dict):
+        return None
+    keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    tokens = sum(int(u.get(k) or 0) for k in keys)
+    if not tokens:
+        return None
+    return json.dumps({"model": message.get("model"), "tokens": tokens})
+
+
+def _window_report(result: dict) -> str | None:
+    """A `usage` event with the context window, which the CLI reports only in `result`."""
+    per_model = result.get("modelUsage")
+    if not isinstance(per_model, dict) or not per_model:
+        return None
+    # the agent's own model did most of the work; side calls (a small model for titles) did little
+    model, info = max(per_model.items(), key=lambda kv: float((kv[1] or {}).get("costUSD") or 0))
+    window = (info or {}).get("contextWindow")
+    return json.dumps({"model": model, "window": int(window)}) if window else None
+
+
 class ClaudeCodeProvider:
     name = "claude-code"
 
@@ -144,7 +171,7 @@ class ClaudeCodeProvider:
 
         stderr_task = asyncio.create_task(read_stderr())
         sid = session_id
-        result_evt: dict | None = None
+        results: list[dict] = []
         rejected_reset: float | None = None
         limit_seen = False
 
@@ -163,7 +190,10 @@ class ClaudeCodeProvider:
                 if t == "system" and evt.get("subtype") == "init":
                     await say("session", sid or "")
                 elif t == "assistant":
-                    for block in (evt.get("message") or {}).get("content") or []:
+                    msg = evt.get("message") or {}
+                    if (u := _context_report(msg)) is not None:
+                        await say("usage", u)
+                    for block in msg.get("content") or []:
                         bt = block.get("type")
                         if bt == "text" and block.get("text", "").strip():
                             await say("text", block["text"].strip())
@@ -179,7 +209,9 @@ class ClaudeCodeProvider:
                             rejected_reset = float(info["resetsAt"])
                         await say("limit", f"usage limit reached ({info.get('rateLimitType') or 'window'})")
                 elif t == "result":
-                    result_evt = evt
+                    results.append(evt)
+                    if (w := _window_report(evt)) is not None:
+                        await say("usage", w)
         except asyncio.CancelledError:
             await self._stop(proc)
             stderr_task.cancel()
@@ -188,7 +220,37 @@ class ClaudeCodeProvider:
         await proc.wait()
         await stderr_task
         stderr = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
-        return self._outcome(result_evt, sid, proc.returncode, stderr, limit_seen, rejected_reset)
+        return self._outcome(self._merge_results(results), sid, proc.returncode, stderr, limit_seen, rejected_reset)
+
+    @staticmethod
+    def _merge_results(results: list[dict]) -> dict | None:
+        """Fold the `result` events of one `claude -p` process into one.
+
+        A process normally emits one result. It emits more when a background task
+        (a shell command, a subagent) finishes after the agent's answer: Claude Code
+        wakes the agent for another turn, and that turn's short reply is the last
+        result. The real report is the first successful one, so it leads and the
+        later replies follow it as notes. Status (error, limit) comes from the last
+        event; cost is the highest total seen.
+        """
+        if len(results) <= 1:
+            return results[0] if results else None
+        last = results[-1]
+        texts = [
+            (e.get("result") or "").strip()
+            for e in results
+            if not e.get("is_error") and e.get("subtype", "success") == "success"
+        ]
+        texts = [t for t in texts if t]
+        merged = dict(last)
+        if texts:
+            report, notes = texts[0], [t for t in texts[1:] if t != texts[0]]
+            merged["result"] = "\n\n".join(
+                [report] + [f"[Later note from the agent, written after its report]\n{n}" for n in notes]
+            )
+        costs = [float(e.get("total_cost_usd") or 0.0) for e in results]
+        merged["total_cost_usd"] = max(costs)
+        return merged
 
     @staticmethod
     def _outcome(

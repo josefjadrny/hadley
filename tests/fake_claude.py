@@ -15,6 +15,8 @@ tool over MCP. Behaviour is driven by the task text:
   FAIL_ONCE ...                (task prefix) first attempt fails with an error
   OVERFLOW_ONCE ...            (task prefix) first session runs out of context
   LONG_REPORT ...              (task prefix) return a 10,000-character report
+  LATE_NOTE ...                (task prefix) after the report, a second turn (a background
+                               task finished late) answers with a short note
 """
 
 import asyncio
@@ -225,7 +227,22 @@ def main():
                 continue
             reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "delegate", {"agent": callee, "task": sub})))
 
-    out({"type": "assistant", "message": {"content": [{"type": "text", "text": f"{agent} working"}]}})
+    usage = {
+        "input_tokens": 5,
+        "cache_read_input_tokens": 40_000,
+        "cache_creation_input_tokens": 9_995,
+        "output_tokens": 0,
+    }
+    out(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "fake-model",
+                "usage": usage,
+                "content": [{"type": "text", "text": f"{agent} working"}],
+            },
+        }
+    )
     result = f"{agent} done: {task.splitlines()[0][:40]}"
     if reports:
         result += " | " + " | ".join(reports)
@@ -241,8 +258,24 @@ def main():
             "session_id": sid,
             "result": result,
             "total_cost_usd": 0.01,
+            "modelUsage": {
+                "fake-model": {"costUSD": 0.01, "contextWindow": 200_000},
+                "fake-small": {"costUSD": 0.0001, "contextWindow": 100_000},
+            },
         }
     )
+    if task.startswith("LATE_NOTE"):
+        out({"type": "assistant", "message": {"content": [{"type": "text", "text": "late note"}]}})
+        out(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": sid,
+                "result": "That notification is for an earlier command; nothing to redo.",
+                "total_cost_usd": 0.02,
+            }
+        )
 
 
 if __name__ == "__main__":

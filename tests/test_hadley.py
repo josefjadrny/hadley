@@ -165,6 +165,22 @@ def test_limit_detection_from_text():
     assert o.kind == "done" and o.result == "ok"
 
 
+def test_late_turn_does_not_replace_the_report():
+    merge = ClaudeCodeProvider._merge_results
+    report = {"type": "result", "is_error": False, "result": "full report", "total_cost_usd": 1.5}
+    late = {"type": "result", "is_error": False, "result": "late note", "total_cost_usd": 1.6}
+    m = merge([report, late])
+    assert m["result"].startswith("full report") and "late note" in m["result"]
+    assert m["total_cost_usd"] == 1.6
+    assert merge([report]) is report and merge([]) is None
+    assert merge([report, dict(report)])["result"] == "full report"  # a repeat is not added twice
+    limited = {"type": "result", "is_error": True, "result": "You've hit your limit"}
+    m = merge([report, limited])
+    assert m["is_error"] and m["result"] == "full report"  # status from the last turn
+    o = ClaudeCodeProvider._outcome(merge([report, late]), "s", 0, "", False, None)
+    assert o.kind == "done" and o.result.startswith("full report")
+
+
 # ---- engine end to end (fake claude) ---------------------------------------------
 
 
@@ -254,6 +270,69 @@ async def test_long_report_is_cut(env):
     assert r.status == "done", r.error
     assert "report cut at 1000 of" in r.result
     assert len(store.jobs_for_run(run.id)[1].result) > 10_000  # full text kept for the user
+
+
+async def test_report_survives_a_late_second_turn(env):
+    store, run = make_run(env, "DELEGATE coder LATE_NOTE write")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    child = store.jobs_for_run(run.id)[1].result
+    assert child.startswith("coder done: LATE_NOTE write"), child
+    assert "Later note from the agent" in child and "earlier command" in child
+    assert "coder done: LATE_NOTE" in r.result  # Mother got the real report
+
+
+async def test_context_use_is_recorded_per_job(env):
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    usage = store.usage_for_run(run.id)
+    jobs = store.jobs_for_run(run.id)
+    assert {j.id for j in jobs} == set(usage)
+    u = usage[jobs[1].id]
+    assert (u.model, u.context_tokens, u.context_window) == ("fake-model", 50_000, 200_000)
+    assert store.known_windows() == {"fake-model": 200_000}
+    assert not [e for e in store.events(run.id) if e.kind == "usage"]  # not a log line
+    acts = store.last_activity(run.id)
+    assert acts[jobs[1].id].text == "coder working"
+
+
+def test_tui_helpers():
+    from hadley.store import Event, Usage
+    from hadley.tui import activity, context_cell, fmt_duration, fmt_tokens, plan_steps
+
+    assert [fmt_tokens(n) for n in (None, 900, 84_300, 1_000_000, 1_500_000)] == ["-", "900", "84k", "1M", "1.5M"]
+    assert [fmt_duration(s) for s in (5, 125, 3725)] == ["5s", "2m05s", "1h02m"]
+    steps = plan_steps("intro\n- [x] Design (Ash)\n- [ ] Build (Bishop)\n* [X] Ship")
+    assert steps == [(True, "Design (Ash)"), (False, "Build (Bishop)"), (True, "Ship")]
+    u = Usage(1, "m", 50_000, None, 0.0)
+    assert context_cell(u, {}).plain == "50k"
+    assert "25%" in context_cell(u, {"m": 200_000}).plain
+    tool = Event(1, 1, 1, 0.0, "tool", 'Bash {"command": "npm test", "description": "Run the tests"}')
+    assert activity(tool) == "Bash · Run the tests"
+    assert activity(Event(1, 1, 1, 0.0, "tool", "mcp__hadley__plan_read {}")) == "hadley:plan_read"
+    edit = Event(1, 1, 1, 0.0, "tool", 'Edit {"file_path": "/w/p/src/a.ts", "old_string": "x"}')
+    assert activity(edit, "/w/p") == "Edit · src/a.ts"
+
+
+async def test_tui_shows_the_team(env):
+    from textual.widgets import DataTable
+
+    from hadley.tui import HadleyApp
+
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    app = HadleyApp(run.id)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        team = app.query_one("#agents", DataTable)
+        rows = [[str(c) for c in team.get_row_at(i)] for i in range(team.row_count)]
+        assert [r[2] for r in rows] == ["mother", "coder", "tester", "loner"]
+        coder = rows[1]
+        assert coder[5] == "done" and "25%" in coder[6] and coder[9] == "finished 1 task"
+        assert rows[3][9] == "not called yet"
+        await pilot.press("t")
+        assert app.query_one("#runs").has_class("hidden")
 
 
 def test_prompts_ask_for_short_reports():

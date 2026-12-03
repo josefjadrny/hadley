@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS events (
     text    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
+-- Live context use per job, kept apart from `jobs` so older Hadley versions that
+-- read the same database never meet columns they do not know.
+CREATE TABLE IF NOT EXISTS job_usage (
+    job_id          INTEGER PRIMARY KEY,
+    model           TEXT,
+    context_tokens  INTEGER,
+    context_window  INTEGER,
+    updated_at      REAL NOT NULL
+);
 """
 
 
@@ -132,6 +141,15 @@ class Event:
     ts: float
     kind: str
     text: str
+
+
+@dataclass
+class Usage:
+    job_id: int
+    model: str | None
+    context_tokens: int | None
+    context_window: int | None
+    updated_at: float
 
 
 class Store:
@@ -250,6 +268,39 @@ class Store:
         """Children whose result has not reached the parent yet."""
         return [c for c in self.children(job_id) if not c.delivered]
 
+    def run_totals(self) -> dict[int, tuple[int, float]]:
+        """(job count, cost) per run, in one query."""
+        rows = self._conn.execute("SELECT run_id, COUNT(*), COALESCE(SUM(cost_usd), 0) FROM jobs GROUP BY run_id")
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    # ---- context usage ---------------------------------------------------
+
+    def set_usage(
+        self, job_id: int, *, model: str | None = None, tokens: int | None = None, window: int | None = None
+    ) -> None:
+        """Record a job's context use; fields left as None keep their stored value."""
+        self._conn.execute(
+            "INSERT INTO job_usage(job_id, model, context_tokens, context_window, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(job_id) DO UPDATE SET model=COALESCE(excluded.model, model), "
+            "context_tokens=COALESCE(excluded.context_tokens, context_tokens), "
+            "context_window=COALESCE(excluded.context_window, context_window), updated_at=excluded.updated_at",
+            (job_id, model, tokens, window, time.time()),
+        )
+
+    def usage_for_run(self, run_id: int) -> dict[int, Usage]:
+        rows = self._conn.execute(
+            "SELECT u.* FROM job_usage u JOIN jobs j ON j.id = u.job_id WHERE j.run_id=?", (run_id,)
+        )
+        return {r["job_id"]: Usage(**dict(r)) for r in rows}
+
+    def known_windows(self) -> dict[str, int]:
+        """Context window per model id, learned from finished turns (the CLI reports it only then)."""
+        rows = self._conn.execute(
+            "SELECT model, context_window FROM job_usage WHERE model IS NOT NULL AND context_window IS NOT NULL "
+            "ORDER BY updated_at"
+        )
+        return {r[0]: r[1] for r in rows}
+
     # ---- events ----------------------------------------------------------
 
     def add_event(self, run_id: int, job_id: int | None, kind: str, text: str) -> None:
@@ -267,6 +318,18 @@ class Store:
         q += " ORDER BY id LIMIT ?"
         args.append(limit)
         return [Event(**dict(r)) for r in self._conn.execute(q, args)]
+
+    def last_activity(
+        self, run_id: int, kinds: tuple[str, ...] = ("tool", "text", "delegate", "limit", "ask")
+    ) -> dict[int, Event]:
+        """The latest event of each job among `kinds`: what an agent is doing right now."""
+        marks = ",".join("?" * len(kinds))
+        rows = self._conn.execute(
+            f"SELECT e.* FROM events e JOIN (SELECT job_id, MAX(id) AS id FROM events WHERE run_id=? "
+            f"AND job_id IS NOT NULL AND kind IN ({marks}) GROUP BY job_id) m ON m.id = e.id",
+            (run_id, *kinds),
+        )
+        return {r["job_id"]: Event(**dict(r)) for r in rows}
 
     def tail_events(self, run_id: int, n: int = 100) -> list[Event]:
         rows = self._conn.execute(

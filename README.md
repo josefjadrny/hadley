@@ -173,7 +173,7 @@ write the file yourself? Press Enter at the first question, then edit `goal:` an
 ```bash
 hadley service install        # Linux: systemd user service · macOS: launchd agent
 hadley run -d                 # hand the run to the service and get your terminal back
-hadley tui                    # live dashboard: p = pause, r = resume, a = approve plan, q = quit
+hadley tui                    # live dashboard: p pause · r resume · a approve plan · t runs · q quit
 ```
 
 > **Linux:** the user service starts when you log in. To start it at boot without logging in,
@@ -238,7 +238,7 @@ can always pass a run number explicitly.
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
 | `hadley resume [run] [-d]` | Resume a paused or interrupted run; approves a plan that's waiting; retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
-| `hadley tui [run]` | Live terminal dashboard |
+| `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), job tree, plan and log. Enter on an agent filters the log |
 | `hadley service install\|uninstall\|status` | Manage the background service |
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley doctor` | Check the setup |

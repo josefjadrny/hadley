@@ -1,21 +1,30 @@
 """Terminal dashboard (`hadley tui`). Read-mostly: it shows the state in the
-database and can pause/resume runs. Agents keep running when it is closed."""
+database and can pause/resume runs. Agents keep running when it is closed.
+
+Layout, top to bottom: a compact strip of runs (hide it with `t`), the selected
+run's summary with plan progress, the team (one row per agent: who, role, model,
+effort, status, context use, cost, time and what it is doing right now), the job
+tree beside the plan, and the log. Select an agent to show only its lines in the
+log; select it again (or press `c`) to show everyone.
+"""
 
 from __future__ import annotations
 
+import re
 import time
 
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import DataTable, Footer, Header, RichLog, Static, Tree
 
 from . import project_files
 from .cli import STATUS_ICONS, alias_of
+from .config import Project, parse_project
 from .engine import daemon_running, run_claimed
-from .store import Job, Run, Store
+from .store import Event, Job, Run, Store, Usage
 
 STATUS_STYLE = {
     "queued": "dim",
@@ -25,6 +34,7 @@ STATUS_STYLE = {
     "done": "green",
     "failed": "bold red",
     "cancelled": "dim",
+    "idle": "dim",
 }
 KIND_STYLE = {
     "tool": "blue",
@@ -37,23 +47,103 @@ KIND_STYLE = {
     "plan": "green",
     "ask": "magenta",
 }
+STEP_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+)$", re.M)
+# tool arguments that say best what a call does, most telling first
+ARG_KEYS = ("description", "file_path", "query", "pattern", "url", "skill", "agent", "command")
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+# ---- small formatters (pure, tested) ------------------------------------------
+
+
+def fmt_tokens(n: int | None) -> str:
+    if not n:
+        return "-"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
+
+
+def fmt_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "-"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def bar(fraction: float, width: int = 10) -> Text:
+    """A meter that turns yellow past 60 % and red past 85 %."""
+    f = min(max(fraction, 0.0), 1.0)
+    full = round(f * width)
+    style = "green" if f < 0.6 else "yellow" if f < 0.85 else "bold red"
+    return Text.assemble(("▰" * full, style), ("▱" * (width - full), "dim"))
+
+
+def context_cell(usage: Usage | None, windows: dict[str, int]) -> Text:
+    """Context use of a job: a meter when the model's window is known, else just the tokens."""
+    if not usage or not usage.context_tokens:
+        return Text("-", style="dim")
+    window = usage.context_window or windows.get(usage.model or "")
+    if not window:
+        return Text(fmt_tokens(usage.context_tokens))
+    f = usage.context_tokens / window
+    return Text.assemble(bar(f, 8), f" {f:4.0%} ", (f"{fmt_tokens(usage.context_tokens)}/{fmt_tokens(window)}", "dim"))
+
+
+def plan_steps(plan: str | None) -> list[tuple[bool, str]]:
+    """Checklist lines of Mother's plan: (done, text)."""
+    return [(m.group(1) != " ", m.group(2).strip()) for m in STEP_RE.finditer(plan or "")]
+
+
+def one_line(text: str, width: int) -> str:
+    s = " ".join(text.split())
+    return s if len(s) <= width else s[: max(width - 1, 1)] + "…"
+
+
+def activity(event: Event | None, workdir: str = "") -> str:
+    """What an event says the agent is doing, in a few words (paths relative to `workdir`)."""
+    if event is None:
+        return ""
+    if event.kind == "tool":
+        name, _, args = event.text.partition(" ")
+        name = name.removeprefix("mcp__").replace("__", ":")
+        for key in ARG_KEYS:
+            if m := re.search(rf'"{key}":\s*"((?:[^"\\]|\\.)*)', args):
+                value = m.group(1)
+                if workdir and value.startswith(workdir.rstrip("/") + "/"):
+                    value = value[len(workdir.rstrip("/")) + 1 :]
+                return f"{name} · {value}"
+        return name
+    if event.kind == "delegate":
+        return event.text.split(":", 1)[0]
+    return event.text
+
+
+# ---- the app ---------------------------------------------------------------------
 
 
 class HadleyApp(App):
     TITLE = "Hadley"
     CSS = """
-    #runs { width: 44; border: round $primary; }
-    #right { border: round $primary; }
-    #middle { height: 45%; }
-    #tree { width: 1fr; }
-    #plan { width: 1fr; border-left: solid $primary; padding: 0 1; }
-    #info { height: auto; padding: 0 1; }
-    #log { border-top: solid $primary; }
+    #runs { height: auto; max-height: 7; border: round $primary-darken-2; }
+    #runs.hidden { display: none; }
+    #summary { height: auto; padding: 0 1; border: round $primary; }
+    #agents { height: auto; max-height: 14; border: round $accent; }
+    #middle { height: 1fr; min-height: 8; }
+    #tree { width: 1fr; border: round $primary-darken-2; }
+    #plan { width: 1fr; border: round $primary-darken-2; padding: 0 1; }
+    #log { height: 1fr; min-height: 6; border: round $primary-darken-2; }
     """
     BINDINGS = [
         ("p", "pause", "Pause"),
         ("r", "resume", "Resume"),
         ("a", "approve", "Approve plan"),
+        ("t", "toggle_runs", "Runs"),
+        ("c", "clear_filter", "All agents"),
         ("q", "quit", "Quit"),
     ]
 
@@ -63,41 +153,64 @@ class HadleyApp(App):
         self.run_id = run_id
         self._last_event = 0
         self._tree_sig = None
-        self._agents: dict[int, str] = {}
         self._plan_sig = None
+        self._aliases: dict[int, str] = {}  # job id -> agent alias
+        self._job_agent: dict[int, str] = {}  # job id -> agent id
+        self._projects: dict[int, Project] = {}
+        self._log_agent: str | None = None  # show only this agent's log lines
+        self._tick = 0
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        with Horizontal():
-            yield DataTable(id="runs", cursor_type="row")
-            with Vertical(id="right"):
-                yield Static(id="info")
-                with Horizontal(id="middle"):
-                    yield Tree("jobs", id="tree")
-                    with VerticalScroll(id="plan"):
-                        yield Static(id="plan_text")
-                yield RichLog(id="log", wrap=True, markup=False)
+        yield DataTable(id="runs", cursor_type="row", zebra_stripes=True)
+        yield Static(id="summary")
+        yield DataTable(id="agents", cursor_type="row", zebra_stripes=True)
+        with Horizontal(id="middle"):
+            yield Tree("jobs", id="tree")
+            with VerticalScroll(id="plan"):
+                yield Static(id="plan_text")
+        yield RichLog(id="log", wrap=True, markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one("#runs", DataTable)
-        table.add_columns("", "id", "status", "project")
+        runs = self.query_one("#runs", DataTable)
+        runs.border_title = "Runs · enter opens · t hides"
+        runs.add_columns("", "run", "status", "project", "started", "jobs", "cost")
+        agents = self.query_one("#agents", DataTable)
+        agents.add_columns("", "agent", "role", "model", "effort", "status", "context", "cost", "time", "now")
+        self.query_one("#tree", Tree).border_title = "Jobs"
+        self.query_one("#plan", VerticalScroll).border_title = "Plan"
+        self.query_one("#log", RichLog).border_title = "Log"
         self.refresh_all()
         self.set_interval(1.0, self.refresh_all)
+
+    def project_of(self, run: Run) -> Project:
+        # the config changes once, when the team is chosen: key on its text so that shows
+        key = hash(run.config_json)
+        if key not in self._projects:
+            self._projects[key] = parse_project(run.config)
+        return self._projects[key]
 
     # ---- data -------------------------------------------------------------
 
     def refresh_all(self) -> None:
+        self._tick += 1
         runs = self.store.list_runs(limit=100)
+        totals = self.store.run_totals()
         table = self.query_one("#runs", DataTable)
         cursor = table.cursor_row
         table.clear()
         for r in runs:
+            n, cost = totals.get(r.id, (0, 0.0))
+            opened = r.id == self.run_id
             table.add_row(
-                STATUS_ICONS.get(r.status, "?"),
-                str(r.id),
+                Text("●" if opened else STATUS_ICONS.get(r.status, "?"), style="bold cyan" if opened else ""),
+                Text(str(r.id), style="bold" if opened else ""),
                 Text(r.status, style=STATUS_STYLE.get(r.status, "")),
-                r.name,
+                Text(r.name, style="bold" if opened else ""),
+                time.strftime("%b %d %H:%M", time.localtime(r.created_at)),
+                str(n),
+                f"${cost:.2f}" if cost else "",
                 key=str(r.id),
             )
         if self.run_id is None and runs:
@@ -112,7 +225,11 @@ class HadleyApp(App):
             self.run_id = run_id
             self._last_event = 0
             self._tree_sig = None
-            self.query_one("#log", RichLog).clear()
+            self._plan_sig = None
+            self._log_agent = None
+            log = self.query_one("#log", RichLog)
+            log.clear()
+            log.border_title = "Log"
 
     def refresh_run(self) -> None:
         if self.run_id is None:
@@ -120,47 +237,131 @@ class HadleyApp(App):
         run = self.store.get_run(self.run_id)
         if not run:
             return
+        project = self.project_of(run)
         jobs = self.store.jobs_for_run(run.id)
-        self._agents = {j.id: alias_of(run, j.agent) for j in jobs}
-        pause = ""
-        if run.status == "paused":
-            until = time.strftime("%H:%M", time.localtime(run.paused_until)) if run.paused_until else "manual"
-            pause = f"  ‖ {run.pause_reason or 'paused'} ({until})"
-        cost = sum(j.cost_usd for j in jobs)
-        self.query_one("#info", Static).update(
-            Text.assemble(
-                (f"run {run.id} · {run.name} · ", "bold"),
-                (run.status, STATUS_STYLE.get(run.status, "")),
-                pause,
-                f"   jobs: {len(jobs)}" + (f"   cost: ${cost:.2f}" if cost else ""),
-                "\n",
-                (
-                    f"? Mother asks: {' '.join(run.question.split())[:300]}   (answer with `hadley answer`)\n",
-                    "bold magenta",
-                )
-                if run.question and run.answer is None
-                else "",
-                (" ".join(run.goal.split())[:200], "dim"),
-            )
-        )
+        self._aliases = {j.id: alias_of(run, j.agent) for j in jobs}
+        self._job_agent = {j.id: j.agent for j in jobs}
+        plan = project_files.plan_for_run(run)
+        self._render_summary(run, jobs, plan)
+        self._render_agents(run, project, jobs)
         sig = tuple((j.id, j.status) for j in jobs)
         if sig != self._tree_sig:
             self._tree_sig = sig
             self._render_tree(run, jobs)
-        plan = project_files.plan_for_run(run)
         sig = (run.id, run.plan_state, plan)
         if sig != self._plan_sig:
             self._plan_sig = sig
-            title = Text("Plan", style="bold")
-            if run.plan_state == "pending":
-                title.append("  waiting for your approval: press a", style="bold yellow")
-            body = Markdown(plan) if plan else Text("Mother has not written a plan yet.", style="dim")
-            self.query_one("#plan_text", Static).update(Group(title, body))
+            self._render_plan(run, plan)
         log = self.query_one("#log", RichLog)
         for e in self.store.events(run.id, after_id=self._last_event):
-            who = self._agents.get(e.job_id, "")
-            log.write(Text.assemble((f"{who:>10} ", "bold"), (f"{e.kind:<8} ", KIND_STYLE.get(e.kind, "")), e.text))
+            self._write_event(log, e)
             self._last_event = e.id
+
+    def _render_summary(self, run: Run, jobs: list[Job], plan: str | None) -> None:
+        end = run.updated_at if run.status in ("done", "failed", "cancelled") else time.time()
+        icon = STATUS_ICONS.get(run.status, "?")
+        if run.status == "running":
+            icon = SPINNER[self._tick % len(SPINNER)]
+        style = STATUS_STYLE.get(run.status, "")
+        line = Text.assemble(
+            (f"{icon} {run.status}", style),
+            ("  ·  elapsed ", "dim"),
+            fmt_duration(end - run.created_at),
+            ("  ·  cost ", "dim"),
+            f"${sum(j.cost_usd for j in jobs):.2f}",
+            ("  ·  jobs ", "dim"),
+            str(len(jobs)),
+            ("  ·  working ", "dim"),
+            str(sum(j.status == "running" for j in jobs)),
+        )
+        if run.status == "paused":
+            until = time.strftime("%H:%M", time.localtime(run.paused_until)) if run.paused_until else "manual"
+            line.append(f"   ‖ {run.pause_reason or 'paused'} (until {until})", style="yellow")
+        parts = [line]
+        steps = plan_steps(plan)
+        if steps:
+            done = sum(d for d, _ in steps)
+            p = Text.assemble(("plan ", "dim"), bar(done / len(steps), 20), f" {done}/{len(steps)}")
+            nxt = next((s for d, s in steps if not d), None)
+            if nxt:
+                p.append("   next: ", style="dim")
+                p.append(one_line(nxt, max(self.size.width - 50, 30)))
+            parts.append(p)
+        if run.plan_state == "pending":
+            parts.append(Text("The plan is waiting for your approval: press a", style="bold yellow"))
+        if run.question and run.answer is None:
+            parts.append(
+                Text(f"? Mother asks: {one_line(run.question, 300)}   (answer with `hadley answer`)", "bold magenta")
+            )
+        if run.error and run.status == "failed":
+            parts.append(Text(one_line(run.error, 300), style="red"))
+        parts.append(Text(one_line(run.goal, max(self.size.width - 6, 40)), style="dim italic"))
+        summary = self.query_one("#summary", Static)
+        summary.border_title = f"run {run.id} · {run.name}"
+        summary.update(Group(*parts))
+
+    def _render_agents(self, run: Run, project: Project, jobs: list[Job]) -> None:
+        now = time.time()
+        usage = self.store.usage_for_run(run.id)
+        windows = self.store.known_windows()
+        acts = self.store.last_activity(run.id)
+        by_agent: dict[str, list[Job]] = {}
+        for j in jobs:
+            by_agent.setdefault(j.agent, []).append(j)
+        now_width = max(self.size.width - 105, 24)
+
+        table = self.query_one("#agents", DataTable)
+        cursor = table.cursor_row
+        table.clear()
+        for name in [project.root] + [n for n in project.agents if n != project.root]:
+            spec = project.agents[name]
+            mine = by_agent.get(name, [])
+            active = [j for j in mine if j.status in ("running", "waiting", "queued")]
+            job = active[-1] if active else (mine[-1] if mine else None)
+            status = job.status if job else "idle"
+
+            if job is None:
+                doing = Text("not called yet", style="dim")
+            elif status == "running":
+                doing = Text(one_line(activity(acts.get(job.id), run.workdir) or "starting…", now_width))
+            elif status == "waiting":
+                kids = [c for c in jobs if c.parent_id == job.id and c.status in ("running", "queued", "waiting")]
+                who = ", ".join(alias_of(run, c.agent) for c in kids)
+                doing = Text(f"waiting for {who}" if who else "waiting", style="yellow")
+            elif status == "failed":
+                doing = Text(one_line(job.error or "failed", now_width), style="red")
+            elif status == "done":
+                doing = Text(f"finished {len(mine)} task{'s' if len(mine) != 1 else ''}", style="green")
+            else:
+                doing = Text(status, style="dim")
+
+            if job and status in ("running", "waiting"):
+                spent: float | None = now - (job.started_at or now)
+            else:
+                spent = sum((j.finished_at or now) - j.started_at for j in mine if j.started_at) if mine else None
+            icon = SPINNER[self._tick % len(SPINNER)] if status == "running" else STATUS_ICONS.get(status, " ")
+            style = STATUS_STYLE.get(status, "")
+            dim = "dim" if job is None else ""
+            table.add_row(
+                Text(icon, style=style),
+                Text(spec.alias or name, style="dim bold" if dim else "bold"),
+                Text(name, style=dim),
+                Text(spec.model or "default", style=dim or "cyan"),
+                Text(spec.effort or "-", style=dim or "magenta"),
+                Text(status, style=style),
+                context_cell(usage.get(job.id) if job else None, windows),
+                # cost is booked when a turn ends, so a busy agent's first turn shows none yet
+                Text(f"${c:.2f}" if (c := sum(j.cost_usd for j in mine)) else ("-" if mine else ""), style=dim),
+                Text(fmt_duration(spent) if mine else ""),
+                doing,
+                key=name,
+            )
+        if table.row_count:
+            table.move_cursor(row=min(cursor, table.row_count - 1))
+        if self._log_agent:
+            table.border_title = f"Team · log shows {project.alias(self._log_agent)} only · c shows everyone"
+        else:
+            table.border_title = "Team · enter filters the log by agent"
 
     def _render_tree(self, run: Run, jobs: list[Job]) -> None:
         tree = self.query_one("#tree", Tree)
@@ -169,21 +370,77 @@ class HadleyApp(App):
         nodes = {}
         for j in jobs:
             label = Text.assemble(
-                f"{STATUS_ICONS.get(j.status, '?')} ",
+                (f"{STATUS_ICONS.get(j.status, '?')} ", STATUS_STYLE.get(j.status, "")),
                 (alias_of(run, j.agent), "bold"),
-                f" #{j.id} ",
+                (f" #{j.id} ", "dim"),
                 (j.status, STATUS_STYLE.get(j.status, "")),
-                ("  " + " ".join(j.task.split())[:60], "dim"),
+                ("  " + one_line(j.task, 60), "dim"),
             )
             parent = nodes.get(j.parent_id, tree.root)
             nodes[j.id] = parent.add(label, expand=True)
         tree.root.expand_all()
 
+    def _render_plan(self, run: Run, plan: str | None) -> None:
+        steps = plan_steps(plan)
+        box = self.query_one("#plan", VerticalScroll)
+        box.border_title = f"Plan {sum(d for d, _ in steps)}/{len(steps)}" if steps else "Plan"
+        parts = []
+        if run.plan_state == "pending":
+            parts.append(Text("waiting for your approval: press a", style="bold yellow"))
+        parts.append(Markdown(plan) if plan else Text("Mother has not written a plan yet.", style="dim"))
+        self.query_one("#plan_text", Static).update(Group(*parts))
+
+    def _write_event(self, log: RichLog, e: Event) -> None:
+        if self._log_agent and self._job_agent.get(e.job_id) != self._log_agent:
+            return
+        log.write(
+            Text.assemble(
+                (time.strftime("%H:%M:%S ", time.localtime(e.ts)), "dim"),
+                (f"{self._aliases.get(e.job_id, ''):>10} ", "bold"),
+                (f"{e.kind:<8} ", KIND_STYLE.get(e.kind, "")),
+                e.text,
+            )
+        )
+
+    def _reload_log(self) -> None:
+        log = self.query_one("#log", RichLog)
+        log.clear()
+        if self.run_id is None:
+            return
+        run = self.store.get_run(self.run_id)
+        if run:
+            jobs = self.store.jobs_for_run(run.id)
+            self._aliases = {j.id: alias_of(run, j.agent) for j in jobs}
+            self._job_agent = {j.id: j.agent for j in jobs}
+        events = self.store.tail_events(self.run_id, 3000 if self._log_agent else 500)
+        for e in events:
+            self._write_event(log, e)
+        self._last_event = events[-1].id if events else 0
+        if self._log_agent and run:
+            log.border_title = f"Log · {self.project_of(run).alias(self._log_agent)} only"
+        else:
+            log.border_title = "Log"
+
     # ---- events -----------------------------------------------------------
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        self.select_run(int(event.row_key.value))
-        self.refresh_run()
+        if event.data_table.id == "runs":
+            self.select_run(int(event.row_key.value))
+            self.refresh_all()
+        elif event.data_table.id == "agents":
+            agent = str(event.row_key.value)
+            self._log_agent = None if self._log_agent == agent else agent
+            self._reload_log()
+            self.refresh_run()
+
+    def action_toggle_runs(self) -> None:
+        self.query_one("#runs", DataTable).toggle_class("hidden")
+
+    def action_clear_filter(self) -> None:
+        if self._log_agent:
+            self._log_agent = None
+            self._reload_log()
+            self.refresh_run()
 
     def action_pause(self) -> None:
         if self.run_id is None:

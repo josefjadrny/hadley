@@ -405,7 +405,9 @@ class Engine:
                 # the session exists once the CLI produced output; from now on we resume it
                 self.store.update_job(job.id, session_id=session_id)
                 seen_session = True
-            if kind != "session":
+            if kind == "usage":
+                self._record_usage(job, text)
+            elif kind != "session":
                 self._log(run, job, kind, text)
 
         try:
@@ -489,6 +491,14 @@ class Engine:
             job.id, status="failed", error=out.error, cost_usd=cost, finished_at=now, session_id=sid or job.session_id
         )
         self._log(run, job, "error", f"{project.alias(job.agent)} failed: {out.error}")
+
+    def _record_usage(self, job: Job, text: str) -> None:
+        """Store a provider's `usage` report ({"model", "tokens", "window"}); it is not a log line."""
+        try:
+            u = json.loads(text)
+            self.store.set_usage(job.id, model=u.get("model"), tokens=u.get("tokens"), window=u.get("window"))
+        except (ValueError, TypeError, AttributeError):
+            pass  # a bad report must never stop the agent
 
     # ---- logging ---------------------------------------------------------
 
