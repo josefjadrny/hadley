@@ -23,6 +23,7 @@
 
 ```text
 ▌ HADLEY ─ STATUS REPORT ─────────────────────────────────────────────────────
+▌ ORDERS ........... one prompt. Type the task, press Enter. Mother does the rest.
 ▌ MOTHER ........... online. Holds the plan, gives the orders.
 ▌ CREW ............. Ash · Bishop · Call · David · Walter · Andy · Rook
 ▌ USAGE LIMIT ...... crew hibernates, wakes when the window reopens.
@@ -38,6 +39,20 @@ lead agent, **Mother**, and the specialist agents she delegates to, unattended. 
 for hours, through usage limits and reboots, and the whole crew is defined in one YAML file you
 can share. Named after Hadley's Hope, the colony in *Aliens*. Agents get android names
 from the films unless you give them your own.
+
+#### All you write is the task
+
+```bash
+uv tool install hadley
+cd my-project
+hadley init        # type the task, then press Enter at every question
+```
+
+One prompt in the terminal, and Hadley does the rest. Mother writes the plan, puts the team
+together and hands out the work. You don't design agents, write configuration or glue scripts
+together. She only stops to show you the plan and the team, and every question has a default,
+so Enter all the way through is fine. Want something changed? Say it in plain words and she
+revises.
 
 #### Mission log
 
@@ -66,6 +81,7 @@ run 3 (crm): done
 
 | Without Hadley | With Hadley |
 |---|---|
+| Setting up a team of agents means designing roles, writing a prompt for each one and wiring them together. | You type one prompt. Mother plans the work, builds the team and runs it. Enter accepts every default. |
 | A big task doesn't fit in one chat. You keep re-prompting and copying context around. | You write the task once. Mother plans it, splits it up and hands the parts to her team. |
 | One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
