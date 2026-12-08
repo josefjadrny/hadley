@@ -1685,3 +1685,29 @@ def test_stripped_openai_takes_the_note_too():
     assert "Be bold.\n\nMother gave you OpenAI" in yaml.safe_load(noted)["agents"]["artist"]["instructions"]
     stripped, _ = without_openai(noted, "version: 1\nname: x\nagents: {}\n")
     assert yaml.safe_load(stripped)["agents"]["artist"]["instructions"] == "Be bold."
+
+
+async def test_tui_marks_subscription_cost(env):
+    from hadley.tui import HadleyApp, cost_cell
+
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    jobs = store.jobs_for_run(run.id)
+    assert {store.auth_for_run(run.id)[j.id] for j in jobs} == {"subscription"}  # recorded on each turn
+    store.update_job(jobs[0].id, cost_usd=2.5)
+    store.update_job(jobs[1].id, cost_usd=1.25)
+    store.set_job_auth(jobs[1].id, "api_key")
+    assert store.auth_for_run(run.id)[jobs[1].id] == "mixed"  # sign-in changed between turns
+    assert str(cost_cell({"subscription": 2.5})) == "~$2.50"
+    assert str(cost_cell({"api_key": 1.25, "subscription": 2.5})) == "$1.25 +~$2.50"
+    assert str(cost_cell({None: 1.0})) == "$1.00"  # older jobs, sign-in unknown
+    app = HadleyApp(run.id)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        from rich.console import Console
+
+        console = Console(width=180, color_system=None)
+        with console.capture() as cap:
+            console.print(app.query_one("#summary").content)
+        assert "$1.25 API + ~$2.50 subscription, not billed" in cap.get()
+        assert "on subscription" in app.query_one("#runs").border_title

@@ -972,10 +972,13 @@ def status(
         _show_question(r)
     for line in job_tree_lines(store.jobs_for_run(r.id), parse_project(r.config).label):
         typer.echo(line)
-    cost = sum(j.cost_usd for j in store.jobs_for_run(r.id))
-    if cost:
-        on_api = all(apikey.resolve(a.get("auth")) == "api_key" for a in r.config.get("agents", {}).values())
-        typer.echo(f"\n{'cost (billed to your API key)' if on_api else 'API-equivalent cost'}: ${cost:.2f}")
+    costs = store.run_costs().get(r.id, {})
+    sub = costs.get("subscription", 0.0)
+    billed = sum(costs.values()) - sub
+    if billed:
+        typer.echo(f"\ncost billed to your API key: ${billed:.2f}")
+    if sub:
+        typer.echo(f"{'' if billed else chr(10)}on your subscription (API-equivalent, not billed): ${sub:.2f}")
     vendor = store.vendor_usage_for_run(r.id)
     if vendor:
         typer.echo("\nbilled to other vendors:")

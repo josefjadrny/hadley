@@ -330,9 +330,11 @@ class Engine:
                 "env": {"HADLEY_HOME": str(paths.home())},
             }
         environ = paths.mcp_environ()
-        auth_set, auth_unset, problem = apikey.auth_env(apikey.resolve(agent.auth), environ)
+        auth = apikey.resolve(agent.auth)
+        auth_set, auth_unset, problem = apikey.auth_env(auth, environ)
         if problem:
             raise ValueError(problem)
+        self.store.set_job_auth(job.id, auth)  # so the cost shown says whether it was billed
         own_servers = {name: mcp_launch_config(name, project.mcp_servers[name], environ) for name in agent.mcp}
         for cfg in own_servers.values():
             if cfg.get("command") == sys.executable and cfg.get("args", [])[:2] == ["-m", "hadley"]:

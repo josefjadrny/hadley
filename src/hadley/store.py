@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS vendor_usage (
     images         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS vendor_usage_run ON vendor_usage(run_id);
+-- How each job signed in: "subscription", "api_key", or "mixed" if that changed between turns.
+-- On a subscription the cost Claude Code reports is what the turns would cost on the API, not a bill.
+CREATE TABLE IF NOT EXISTS job_auth (
+    job_id  INTEGER PRIMARY KEY,
+    auth    TEXT NOT NULL
+);
 """
 
 
@@ -299,6 +305,32 @@ class Store:
         """(job count, cost) per run, in one query."""
         rows = self._conn.execute("SELECT run_id, COUNT(*), COALESCE(SUM(cost_usd), 0) FROM jobs GROUP BY run_id")
         return {r[0]: (r[1], r[2]) for r in rows}
+
+    def run_costs(self) -> dict[int, dict[str | None, float]]:
+        """Cost per run, split by how the jobs signed in (None: not recorded, older jobs)."""
+        rows = self._conn.execute(
+            "SELECT j.run_id, a.auth, SUM(j.cost_usd) FROM jobs j LEFT JOIN job_auth a ON a.job_id = j.id "
+            "WHERE j.cost_usd > 0 GROUP BY j.run_id, a.auth"
+        )
+        out: dict[int, dict[str | None, float]] = {}
+        for run_id, auth, cost in rows:
+            out.setdefault(run_id, {})[auth] = cost
+        return out
+
+    # ---- how jobs signed in ------------------------------------------------
+
+    def set_job_auth(self, job_id: int, auth: str) -> None:
+        self._conn.execute(
+            "INSERT INTO job_auth(job_id, auth) VALUES (?,?) "
+            "ON CONFLICT(job_id) DO UPDATE SET auth=CASE WHEN auth=excluded.auth THEN auth ELSE 'mixed' END",
+            (job_id, auth),
+        )
+
+    def auth_for_run(self, run_id: int) -> dict[int, str]:
+        rows = self._conn.execute(
+            "SELECT a.job_id, a.auth FROM job_auth a JOIN jobs j ON j.id = a.job_id WHERE j.run_id=?", (run_id,)
+        )
+        return {r[0]: r[1] for r in rows}
 
     # ---- context usage ---------------------------------------------------
 

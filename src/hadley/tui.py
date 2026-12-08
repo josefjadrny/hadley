@@ -83,6 +83,34 @@ def vendor_line(usage: list[VendorUsage]) -> Text | None:
     return line
 
 
+SUB_MARK = "~"  # a cost made on the subscription: what it would cost on the API, not billed
+
+
+def split_costs(costs: dict[str | None, float]) -> tuple[float, float]:
+    """(billed, on the subscription). A job whose sign-in is not known (older ones) or changed
+    between turns counts as billed: better to look pricier than to hide a bill."""
+    sub = costs.get("subscription", 0.0)
+    return sum(costs.values()) - sub, sub
+
+
+def costs_by_auth(jobs: list[Job], auths: dict[int, str]) -> dict[str | None, float]:
+    out: dict[str | None, float] = {}
+    for j in jobs:
+        out[auths.get(j.id)] = out.get(auths.get(j.id), 0.0) + j.cost_usd
+    return out
+
+
+def cost_cell(costs: dict[str | None, float], style: str = "") -> Text:
+    """`$1.20` billed, `~$2.20` on the subscription, `$1.20 +~$2.20` both."""
+    billed, sub = split_costs(costs)
+    t = Text(style=style)
+    if billed:
+        t.append(f"${billed:.2f}")
+    if sub:
+        t.append((" +" if billed else "") + f"{SUB_MARK}${sub:.2f}", style="italic")
+    return t
+
+
 def fmt_duration(seconds: float | None) -> str:
     if seconds is None or seconds < 0:
         return "-"
@@ -216,11 +244,12 @@ class HadleyApp(App):
         self._tick += 1
         runs = self.store.list_runs(limit=100)
         totals = self.store.run_totals()
+        costs = self.store.run_costs()
         table = self.query_one("#runs", DataTable)
         cursor = table.cursor_row
         table.clear()
         for r in runs:
-            n, cost = totals.get(r.id, (0, 0.0))
+            n, _ = totals.get(r.id, (0, 0.0))
             opened = r.id == self.run_id
             table.add_row(
                 Text("●" if opened else STATUS_ICONS.get(r.status, "?"), style="bold cyan" if opened else ""),
@@ -229,9 +258,11 @@ class HadleyApp(App):
                 Text(r.name, style="bold" if opened else ""),
                 time.strftime("%b %d %H:%M", time.localtime(r.created_at)),
                 str(n),
-                f"${cost:.2f}" if cost else "",
+                cost_cell(costs.get(r.id, {})),
                 key=str(r.id),
             )
+        on_sub = any(c.get("subscription") for c in costs.values())
+        table.border_title = "Runs · enter opens · t hides" + (f" · {SUB_MARK}$ on subscription" if on_sub else "")
         if self.run_id is None and runs:
             self.select_run(runs[0].id)
         if runs:
@@ -282,12 +313,18 @@ class HadleyApp(App):
         if run.status == "running":
             icon = SPINNER[self._tick % len(SPINNER)]
         style = STATUS_STYLE.get(run.status, "")
+        auths = self.store.auth_for_run(run.id)
+        billed, sub = split_costs(costs_by_auth(jobs, auths))
         line = Text.assemble(
             (f"{icon} {run.status}", style),
             ("  ·  elapsed ", "dim"),
             fmt_duration(end - run.created_at),
             ("  ·  cost ", "dim"),
-            f"${sum(j.cost_usd for j in jobs):.2f}",
+            f"${billed:.2f}" if billed or not sub else "",
+            (" API" if billed and sub else "", "dim"),
+            (" + " if billed and sub else "", "dim"),
+            (f"{SUB_MARK}${sub:.2f}" if sub else "", "italic"),
+            (" subscription, not billed" if sub else "", "dim"),
             ("  ·  jobs ", "dim"),
             str(len(jobs)),
             ("  ·  working ", "dim"),
@@ -324,6 +361,7 @@ class HadleyApp(App):
     def _render_agents(self, run: Run, project: Project, jobs: list[Job]) -> None:
         now = time.time()
         usage = self.store.usage_for_run(run.id)
+        auths = self.store.auth_for_run(run.id)
         windows = self.store.known_windows()
         acts = self.store.last_activity(run.id)
         by_agent: dict[str, list[Job]] = {}
@@ -372,7 +410,9 @@ class HadleyApp(App):
                 Text(status, style=style),
                 context_cell(usage.get(job.id) if job else None, windows),
                 # cost is booked when a turn ends, so a busy agent's first turn shows none yet
-                Text(f"${c:.2f}" if (c := sum(j.cost_usd for j in mine)) else ("-" if mine else ""), style=dim),
+                cost_cell(costs_by_auth(mine, auths), style=dim)
+                if any(j.cost_usd for j in mine)
+                else Text("-" if mine else "", style=dim),
                 Text(fmt_duration(spent) if mine else ""),
                 doing,
                 key=name,

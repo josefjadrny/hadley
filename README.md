@@ -133,7 +133,7 @@ over it, which is handy in scripts and CI. Never chosen: subscription.
 
 | Sign-in | Who pays | Limits | Notes |
 | --- | --- | --- | --- |
-| `subscription` | your Claude plan | the plan's usage windows; Hadley pauses until they reopen | any `ANTHROPIC_API_KEY` in your shell is hidden from the agents |
+| `subscription` | your Claude plan | the plan's usage windows; Hadley pauses until they reopen | any `ANTHROPIC_API_KEY` in your shell is hidden from the agents. The cost shown is what the work would cost on the API, not a bill: the dashboard marks it `~$` |
 | `api_key` | your Anthropic API account, per token | short rate limits; Hadley retries after 2 minutes | set the key with `hadley api-key`; the cost shown is what you pay. Claude Code turns off claude.ai connectors while a key is in use |
 
 A project that should always run one way (say, unattended on a key) can override your setting
