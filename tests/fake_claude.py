@@ -83,6 +83,7 @@ def propose_team(prompt):
     extra = "  sound-designer:\n    purpose: Make the sounds.\n    model: sonnet\n" if changed else ""
     if "IMAGES" in prompt and "does not want OpenAI" not in prompt:  # a task that needs pictures
         extra += "  artist:\n    purpose: Paint the game art.\n    model: sonnet\n    mcp: [openai]\n"
+        extra += "    openai: Make the sprites with img-1, low quality, as .webp.\n"
     text = TEAM.format(extra_call=", sound-designer" if changed else "", extra=extra)
     if "artist:" in extra:
         text = text.replace("can_call: [builder, checker", "can_call: [builder, checker, artist")

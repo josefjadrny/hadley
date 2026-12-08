@@ -28,7 +28,8 @@ OPENAI_SERVER_BLOCK = f"""mcp_servers:
     env: {{OPENAI_API_KEY: "${{OPENAI_API_KEY}}"}}
 """
 OPENAI_MODELS_PAGE = "https://developers.openai.com/api/docs/models"
-OPENAI_NOTE = "Mother gave you OpenAI as a tool"  # starts the note in an agent's instructions
+OPENAI_NOTE = "You have OpenAI as a tool"  # starts the note in an agent's instructions
+OLD_OPENAI_NOTE = "Mother gave you OpenAI as a tool"  # the same note before v0.14.2
 MAX_LIVE_MODELS = 120  # newest first; enough to see every current family
 TIMEOUT_SECONDS = 900  # checking OpenAI's offer live takes a few extra minutes
 
@@ -67,7 +68,7 @@ Rules:
 - Keep the tree shallow: Mother calls most agents directly. Let an agent call another only when
   it clearly needs to (e.g. a coder calling a tester).
 - Include a role that checks the work (reviewer, tester or fact-checker).
-- Keep it short: no instructions, MCP servers or tools (except `mcp: [openai]`, below); the user
+- Keep it short: no instructions, MCP servers or tools (except `mcp: [openai]` with its `openai:` line, below); the user
   can add those later.
 - No comments, no text outside the YAML block.
 
@@ -82,12 +83,18 @@ listed models do. Your own memory of OpenAI's models and products is likely outd
 on what you checked now. Where Claude does a job well, keep it on Claude. Suggest OpenAI only for
 the parts where it is clearly better: weigh quality first, then cost (OpenAI bills per call and
 needs a key, while the user's Claude use may already be paid for). When OpenAI is the better
-choice for part of the work, give the agent that does it `mcp: [openai]` and add one top-level
-line above `agents:`:
+choice for part of the work, give the agent that does it `mcp: [openai]` and two lines:
 
 ```yaml
 openai: <for the user: what OpenAI does here, which model or service you found now, why it beats Claude there>
+agents:
+  <agent-id>:
+    mcp: [openai]
+    openai: <for the agent: what to hand to OpenAI, which model, settings that keep it small and cheap>
 ```
+
+The top-level line (above `agents:`) is for the user, who decides on it. The agent's own
+`openai:` line is an order only it reads (e.g. size, quality, file format): no reasoning there.
 
 Name an OpenAI model or service only if you saw it in the list or on OpenAI's pages just now.
 """
@@ -170,22 +177,28 @@ def _parse_proposal(text: str) -> tuple[str, str | None]:
         raise TeamError("the proposal is not an `agents:` section")
     if extra := sorted(set(data) - {"agents", "openai"}):
         raise TeamError(f"unexpected top-level key(s): {', '.join(extra)}")
+    for aid, agent in data["agents"].items():
+        if not isinstance(agent, dict):
+            continue
+        task = str(agent.pop("openai", None) or "").strip()  # never kept: not a project-file key
+        if OPENAI_SERVER in (agent.get("mcp") or []):
+            if not task:
+                raise TeamError(f"agent {aid} uses openai, but has no `openai:` line saying what to hand to it")
+            with_openai_note(agent, task)
     agents = yaml.safe_dump({"agents": data["agents"]}, sort_keys=False, allow_unicode=True, width=1000)
     reason = data.get("openai")
     return agents, (str(reason).strip() or None) if reason else None
 
 
-def with_openai_note(block: str, reason: str) -> str:
-    """Tell the agents that got OpenAI what Mother chose it for; they never see her proposal."""
-    data = yaml.safe_load(block)
+def with_openai_note(agent: dict, task: str) -> dict:
+    """Give an agent that got OpenAI Mother's order for it. Only the order: her reasoning was
+    for the user, who decided on it, not for the agent."""
     note = (
-        f"{OPENAI_NOTE} for this: {reason} Check `list_models` before you rely "
-        "on a model: what is current may have changed since."
+        f"{OPENAI_NOTE}: {task.rstrip()} Check `list_models` before you rely on a model: "
+        "what is current may have changed since."
     )
-    for agent in data["agents"].values():
-        if isinstance(agent, dict) and OPENAI_SERVER in (agent.get("mcp") or []):
-            agent["instructions"] = f"{agent['instructions'].strip()}\n\n{note}" if agent.get("instructions") else note
-    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=1000)
+    agent["instructions"] = f"{agent['instructions'].strip()}\n\n{note}" if agent.get("instructions") else note
+    return agent
 
 
 def uses_openai(project: Project) -> bool:
@@ -200,7 +213,8 @@ def without_openai(block: str, project_text: str) -> tuple[str, Project]:
             agent["mcp"] = [m for m in agent["mcp"] if m != OPENAI_SERVER]
             if not agent["mcp"]:
                 del agent["mcp"]
-            kept = [x for x in (agent.get("instructions") or "").split("\n\n") if not x.startswith(OPENAI_NOTE)]
+            notes = (OPENAI_NOTE, OLD_OPENAI_NOTE)
+            kept = [x for x in (agent.get("instructions") or "").split("\n\n") if not x.startswith(notes)]
             if kept:
                 agent["instructions"] = "\n\n".join(kept)
             else:
@@ -265,10 +279,7 @@ def propose(
                 raise TeamError("Mother has no team in it (her can_call is empty)")
             if uses_openai(project) and not reason:
                 raise TeamError("an agent uses openai, but there is no top-level `openai:` reason")
-            if not uses_openai(project):
-                return block, project, None
-            block = with_openai_note(block, reason)
-            return block, parse_project(yaml.safe_load(with_openai_server(replace_agents(project_text, block)))), reason
+            return block, project, reason if uses_openai(project) else None
         except (TeamError, ValueError, yaml.YAMLError) as e:
             error = str(e).splitlines()[0][:300]
     raise TeamError(f"Mother's proposal was not a valid team: {error}")

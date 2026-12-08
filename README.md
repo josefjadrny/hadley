@@ -402,9 +402,10 @@ model and why, and asks: with OpenAI or without? That checking makes the team st
 minutes.
 
 This is the only time you're asked; once the work runs, nothing asks you anything. Say yes and
-Hadley adds the server to the project file and tells the agent what Mother found. If you have no
-key yet, it links you to one and stores the key you paste. Say no and she plans the team
-without it.
+Hadley adds the server to the project file and gives the agent Mother's order for it: what to
+hand to OpenAI, which model, and how to keep it cheap. Her reasons were for you, not for the
+agent. If you have no key yet, it links you to one and stores the key you paste. Say no and she
+plans the team without it.
 
 To set it up yourself:
 
@@ -431,7 +432,7 @@ The agent's tools:
 
 | Tool | What it does |
 |---|---|
-| `generate_image` | Make an image, or edit existing ones (keep a logo, match a style). |
+| `generate_image` | Make an image, or edit existing ones (keep a logo, match a style). Saves .png, .jpg or .webp; `compression` keeps .webp and .jpg files small. |
 | `speak` | Text to speech: voice-overs, narration. |
 | `transcribe` | Audio or video to text, or to subtitles. |
 | `ask` | Ask any OpenAI model anything, with images if needed. |
@@ -446,6 +447,8 @@ The agent's tools:
   it.
 - **Usage is tracked.** Each call shows in the log. The TUI and `hadley status RUN` sum the
   calls, tokens and images per model. There is no spending cap yet.
+- **Small files.** A .png image comes back at full size (about 1 MB at 1024x1024). Save as
+  .webp with `compression` (it keeps transparency) for sprites and web assets.
 - Files are read and saved only inside the workdir. `call_api` can't delete anything or
   touch account settings.
 - **OpenAI's offer changes.** Its video API, for example, shut down in September 2026. The

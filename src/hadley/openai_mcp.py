@@ -270,6 +270,7 @@ class OpenAITools:
         background: str = "auto",
         model: str | None = None,
         references: list[str] | None = None,
+        compression: int | None = None,
     ) -> str:
         model = model or self.image_model
         if problem := self._check(model, "--image-model"):
@@ -299,6 +300,10 @@ class OpenAITools:
             "background": background,
             "output_format": IMAGE_FORMATS[target.suffix.lower()],
         }
+        if compression is not None:
+            if body["output_format"] not in ("webp", "jpeg"):
+                return "ERROR: `compression` works only for .webp and .jpg; save as .webp to keep transparency."
+            body["output_compression"] = max(0, min(100, int(compression)))
         try:
             if uploads:
                 resp = self.request("POST", "/images/edits", body, uploads)
@@ -475,26 +480,28 @@ def hadley_usage_sink() -> UsageSink | None:
         return None
     from .store import Store
 
-    store = Store()
-
     def sink(kind: str, model: str, input_tokens: int, output_tokens: int, images: int) -> None:
-        store.add_vendor_usage(
-            run_id,
-            job_id,
-            vendor="openai",
-            model=model,
-            kind=kind,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            images=images,
-        )
         if images:
             what = f"{images} image{'s' if images != 1 else ''}"
         elif input_tokens or output_tokens:
             what = f"{input_tokens:,} in / {output_tokens:,} out tokens"
         else:
             what = "1 call"
-        store.add_event(run_id, job_id, "openai", f"OpenAI {kind} · {model} · {what}")
+        store = Store()  # here, not once: tools run in worker threads, and SQLite ties a connection to one
+        try:
+            store.add_vendor_usage(
+                run_id,
+                job_id,
+                vendor="openai",
+                model=model,
+                kind=kind,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                images=images,
+            )
+            store.add_event(run_id, job_id, "openai", f"OpenAI {kind} · {model} · {what}")
+        finally:
+            store.close()
 
     return sink
 
@@ -567,6 +574,10 @@ def serve(
             "`size`: e.g. 1024x1024, 1536x1024 (landscape), 1024x1536 (portrait) or auto. "
             "`quality`: e.g. low, medium, high or auto. "
             "`background`: transparent, opaque or auto. Newer models may accept more values. "
+            "Keep files small: a .png comes back at full size (about 1 MB at 1024x1024), so for "
+            "sprites, icons and web pages save as .webp (it keeps transparency) with `compression` "
+            "(0-100, lower is smaller; around 80 looks the same and is many times smaller). "
+            "Ask for the smallest `size` that fits and low `quality` for drafts and small sprites. "
             f"`model`: an OpenAI image model {model_note(tools.image_model)}.{allowed_note} "
             "Each call costs money: do not generate variations nobody asked for."
         )
@@ -579,8 +590,11 @@ def serve(
         background: str = "auto",
         model: str | None = None,
         references: list[str] | None = None,
+        compression: int | None = None,
     ) -> str:
-        return await asyncio.to_thread(tools.generate_image, prompt, path, size, quality, background, model, references)
+        return await asyncio.to_thread(
+            tools.generate_image, prompt, path, size, quality, background, model, references, compression
+        )
 
     @mcp.tool(
         description=(

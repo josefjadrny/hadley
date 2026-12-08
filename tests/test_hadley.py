@@ -1301,6 +1301,10 @@ def test_openai_generate_image_saves_inside_workdir(tmp_path):
     method, path, body, files = sent[0]
     assert (method, path, files) == ("POST", "/images/generations", None)
     assert body["model"] == "img-1" and body["output_format"] == "webp" and body["size"] == "1024x1024"
+    assert "output_compression" not in body
+    tools.generate_image("a fox", "fox.webp", compression=80)
+    assert sent[-1][2]["output_compression"] == 80
+    assert "only for .webp and .jpg" in tools.generate_image("a fox", "fox.png", compression=80)
 
 
 def test_openai_refuses_paths_outside_workdir_and_reports_errors(tmp_path):
@@ -1363,6 +1367,7 @@ def test_openai_multipart_body():
 
 def test_openai_usage_is_recorded_for_the_job(env, tmp_path, monkeypatch):
     import base64
+    import threading
 
     from hadley.openai_mcp import hadley_usage_sink
 
@@ -1379,7 +1384,9 @@ def test_openai_usage_is_recorded_for_the_job(env, tmp_path, monkeypatch):
     tools, _ = _openai(tmp_path, reply, on_usage=hadley_usage_sink())
     tools.ask("a", model="gpt-x")
     tools.ask("b", model="gpt-x")
-    tools.generate_image("c", "c.png", model="img-1")
+    worker = threading.Thread(target=tools.generate_image, args=("c", "c.png"), kwargs={"model": "img-1"})
+    worker.start()  # the MCP server runs each call in a worker thread (asyncio.to_thread)
+    worker.join()
     totals = {u.model: u for u in store.vendor_usage_for_run(run.id)}
     assert (totals["gpt-x"].calls, totals["gpt-x"].input_tokens, totals["gpt-x"].output_tokens) == (2, 2400, 600)
     assert (totals["img-1"].calls, totals["img-1"].images) == (1, 1)
@@ -1440,9 +1447,14 @@ def test_team_proposal_with_openai_reason(tmp_path):
 
     block, reason = _parse_proposal(
         "```yaml\nopenai: Claude cannot paint.\nagents:\n  mother:\n    purpose: lead\n    can_call: [artist]\n"
-        "  artist:\n    purpose: art\n    mcp: [openai]\n```"
+        "  artist:\n    purpose: art\n    mcp: [openai]\n    openai: Paint with img-1.\n```"
     )
-    assert reason == "Claude cannot paint." and block.startswith("agents:") and "openai:" not in block.split("\n")[0]
+    assert reason == "Claude cannot paint." and block.startswith("agents:") and "openai:" not in block
+    artist = yaml.safe_load(block)["agents"]["artist"]
+    assert artist["instructions"].startswith("You have OpenAI as a tool: Paint with img-1.")
+    assert "Claude cannot paint" not in artist["instructions"]  # the reason was for the user
+    with pytest.raises(Exception, match="no `openai:` line"):
+        _parse_proposal("agents:\n  mother: {purpose: p, can_call: [a]}\n  a: {purpose: a, mcp: [openai]}\n")
     with pytest.raises(Exception, match="unexpected top-level"):
         _parse_proposal("goal: x\nagents:\n  mother: {purpose: p}\n")
 
@@ -1668,7 +1680,8 @@ def test_openai_agent_learns_why_it_has_openai(env, monkeypatch):
     monkeypatch.setattr(team, "openai_live", lambda: "live")
     out, text = _team_cli(env, monkeypatch, "y\ny\n")
     p = parse_project(__import__("yaml").safe_load(text))
-    assert p.agents["artist"].instructions.startswith("Mother gave you OpenAI as a tool for this: Claude cannot paint")
+    assert p.agents["artist"].instructions.startswith("You have OpenAI as a tool: Make the sprites with img-1")
+    assert "Claude cannot paint" not in p.agents["artist"].instructions
     assert "list_models" in p.agents["artist"].instructions
 
 
@@ -1681,9 +1694,17 @@ def test_stripped_openai_takes_the_note_too():
         "agents:\n  mother: {purpose: p, can_call: [artist]}\n"
         "  artist:\n    purpose: a\n    instructions: Be bold.\n    mcp: [openai]\n"
     )
-    noted = with_openai_note(block, "Pictures.")
-    assert "Be bold.\n\nMother gave you OpenAI" in yaml.safe_load(noted)["agents"]["artist"]["instructions"]
+    data = yaml.safe_load(block)
+    with_openai_note(data["agents"]["artist"], "Pictures.")
+    noted = yaml.safe_dump(data)
+    assert (
+        "Be bold.\n\nYou have OpenAI as a tool: Pictures." in yaml.safe_load(noted)["agents"]["artist"]["instructions"]
+    )
     stripped, _ = without_openai(noted, "version: 1\nname: x\nagents: {}\n")
+    assert yaml.safe_load(stripped)["agents"]["artist"]["instructions"] == "Be bold."
+    data["agents"]["artist"]["instructions"] = "Be bold.\n\nMother gave you OpenAI as a tool for this: x"
+    old = yaml.safe_dump(data)
+    stripped, _ = without_openai(old, "version: 1\nname: x\nagents: {}\n")  # pre-0.14.2 notes go too
     assert yaml.safe_load(stripped)["agents"]["artist"]["instructions"] == "Be bold."
 
 
