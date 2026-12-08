@@ -49,6 +49,23 @@ API = "https://api.openai.com/v1"
 DOCS = "https://developers.openai.com/api/reference"
 TIMEOUT_SECONDS = 600  # reasoning models, big images and long audio can take minutes
 IMAGE_FORMATS = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif", ".svg": "svg"}
+# Fixed, because mimetypes reads the OS's table: macOS calls .m4a audio/mp4a-latm, for one.
+UPLOAD_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp3": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".mpeg": "audio/mpeg",
+    ".mpga": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+}
 AUDIO_FORMATS = {".mp3": "mp3", ".opus": "opus", ".aac": "aac", ".flac": "flac", ".wav": "wav", ".pcm": "pcm"}
 MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # OpenAI sets its own, lower limits per endpoint
@@ -147,7 +164,8 @@ def _read_file(root: Path, path: str, limit: int = MAX_UPLOAD_BYTES) -> tuple[Pa
         return f"ERROR: {path} does not exist."
     if target.stat().st_size > limit:
         return f"ERROR: {path} is larger than {limit // (1024 * 1024)} MB."
-    return target, target.read_bytes(), mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    mime = UPLOAD_MIME.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0]
+    return target, target.read_bytes(), mime or "application/octet-stream"
 
 
 def _tokens(resp: dict | Raw) -> tuple[int, int]:
