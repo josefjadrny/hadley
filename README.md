@@ -28,6 +28,7 @@
 ▌ USAGE LIMIT ...... crew hibernates, wakes when the window reopens.
 ▌ REBOOT ........... state restored from the log. Mission continues.
 ▌ AIRLOCK .......... each agent gets only its own tools and skills.
+▌ OUTSIDE HELP ..... OpenAI on call: images, second opinions. Crew stays on Claude.
 ▌ MANIFEST ......... one .hadley/ folder. Commit it, and anyone gets the same crew.
 ▌─────────────────────────────────────────────────────────────────────────────
 ```
@@ -69,6 +70,7 @@ run 3 (crm): done
 | One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
+| Claude can't draw, and switching a whole team to another vendor just for pictures is a pain. | Need pretty images for your project? No problemo. One agent gets [OpenAI as a tool](#openai-as-a-tool) for images and second opinions, and the rest of the crew stays on your Claude subscription. |
 | Agents either have no tools, or all of your tools, including your mail. | Each agent gets only the MCP servers it needs: a browser for the tester, nothing extra for the coder. |
 | You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time and approve before work starts. When she's unsure, she asks you instead of guessing. |
 | Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
@@ -265,7 +267,7 @@ can always pass a run number explicitly.
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
 | `hadley resume [run] [-d]` | Resume a paused or interrupted run; shows a plan that's waiting for approval (approves it without a terminal); retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
-| `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), job tree, plan and log. Enter on an agent filters the log |
+| `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), OpenAI usage, job tree, plan and log. Enter on an agent filters the log |
 | `hadley service install\|uninstall\|status` | Manage the background service |
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley auth [subscription\|api_key]` | Show or choose how your agents sign in, for all your projects |
@@ -382,9 +384,12 @@ Notes:
 
 ### OpenAI as a tool
 
-Agents can use OpenAI models while every agent keeps running on your Claude subscription.
-Give one agent Hadley's OpenAI server and it can call OpenAI as a tool. OpenAI bills your key
-only for those calls.
+**Need pretty images for your project? No problemo.** Need a second opinion from another
+model? Also no problemo. Hire a designer for the crew. It keeps working on your Claude
+subscription like everyone else, and calls OpenAI only when it needs a picture or an outside
+view. A logo, hero images, icons in a matching set, a review of a screenshot: it saves the
+files in your project and moves on. OpenAI bills your key only for those calls, and you see
+every one.
 
 1. Add `OPENAI_API_KEY=sk-...` to Hadley's `env` file, `$HADLEY_HOME/env` (`hadley doctor`
    shows the folder).
@@ -418,8 +423,8 @@ The agent gets three tools:
   examples; `list_models` shows the real ones.
 - **The key goes only to this server.** Agents never see `OPENAI_API_KEY`, even if you export
   it.
-- **Usage is tracked.** Each call shows in the log, and `hadley status RUN` sums the tokens and
-  images per model. There is no spending cap.
+- **Usage is tracked.** Each call shows in the log. The TUI and `hadley status RUN` sum the
+  tokens and images per model. There is no spending cap yet.
 - Files are read and saved only inside the workdir.
 
 ---
@@ -539,7 +544,8 @@ package and uploads it to PyPI.
 ## Roadmap
 
 - [ ] Agents working in parallel, each in its own git worktree
-- [ ] More providers: Anthropic API, OpenAI, Gemini; other CLIs such as Codex and Gemini CLI
+- [x] OpenAI as a tool for any agent: images and second opinions ([details](#openai-as-a-tool))
+- [ ] More providers to run agents on: Anthropic API, OpenAI, Gemini; other CLIs such as Codex and Gemini CLI
 - [ ] Web UI on top of the same state
 - [ ] Budgets per run and per agent; approval gates for risky actions
 - [ ] Moving a run to another machine (export / import)

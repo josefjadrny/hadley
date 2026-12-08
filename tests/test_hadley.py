@@ -335,6 +335,31 @@ async def test_tui_shows_the_team(env):
         assert app.query_one("#runs").has_class("hidden")
 
 
+async def test_tui_shows_openai_usage(env):
+    from hadley.tui import HadleyApp, vendor_line
+
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    job = store.jobs_for_run(run.id)[0].id
+    store.add_vendor_usage(
+        run.id, job, vendor="openai", model="gpt-x", kind="ask", input_tokens=12400, output_tokens=2100
+    )
+    store.add_vendor_usage(run.id, job, vendor="openai", model="img-1", kind="image", images=1)
+    store.add_vendor_usage(run.id, job, vendor="openai", model="img-1", kind="image", images=1)
+    line = str(vendor_line(store.vendor_usage_for_run(run.id)))
+    assert "openai img-1 2 calls, 2 images" in line and "openai gpt-x 1 call, 12k in / 2k out" in line
+    assert vendor_line([]) is None
+    app = HadleyApp(run.id)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        from rich.console import Console
+
+        console = Console(width=180, color_system=None)
+        with console.capture() as cap:
+            console.print(app.query_one("#summary").content)
+        assert "openai gpt-x 1 call" in cap.get()
+
+
 def test_prompts_ask_for_short_reports():
     p = parse_project(project_dict())
     from hadley.prompts import system_prompt

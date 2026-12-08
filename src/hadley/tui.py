@@ -24,7 +24,7 @@ from . import project_files
 from .cli import STATUS_ICONS, alias_of
 from .config import Project, parse_project
 from .engine import daemon_running, run_claimed
-from .store import Event, Job, Run, Store, Usage
+from .store import Event, Job, Run, Store, Usage, VendorUsage
 
 STATUS_STYLE = {
     "queued": "dim",
@@ -63,6 +63,24 @@ def fmt_tokens(n: int | None) -> str:
     if n >= 1_000_000:
         return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
     return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
+
+
+def vendor_line(usage: list[VendorUsage]) -> Text | None:
+    """Calls billed to other vendors (openai-mcp), one entry per model; None if there are none."""
+    if not usage:
+        return None
+    line = Text.assemble(("billed to other vendors  ", "dim"))
+    for i, u in enumerate(usage):
+        if i:
+            line.append("  ·  ", style="dim")
+        line.append(f"{u.vendor} {u.model} ", style="cyan")
+        parts = [f"{u.calls} call{'s' if u.calls != 1 else ''}"]
+        if u.input_tokens or u.output_tokens:
+            parts.append(f"{fmt_tokens(u.input_tokens)} in / {fmt_tokens(u.output_tokens)} out")
+        if u.images:
+            parts.append(f"{u.images} image{'s' if u.images != 1 else ''}")
+        line.append(", ".join(parts))
+    return line
 
 
 def fmt_duration(seconds: float | None) -> str:
@@ -279,6 +297,8 @@ class HadleyApp(App):
             until = time.strftime("%H:%M", time.localtime(run.paused_until)) if run.paused_until else "manual"
             line.append(f"   ‖ {run.pause_reason or 'paused'} (until {until})", style="yellow")
         parts = [line]
+        if vendor := vendor_line(self.store.vendor_usage_for_run(run.id)):
+            parts.append(vendor)
         steps = plan_steps(plan)
         if steps:
             done = sum(d for d, _ in steps)
