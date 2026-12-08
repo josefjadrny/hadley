@@ -599,16 +599,72 @@ def _with_timer(text: str, work):
         typer.echo()
 
 
+NO_OPENAI = (
+    "The user does not want OpenAI in this run: propose the team without `mcp: [openai]` and without "
+    "the `openai:` line, so Claude does all of the work."
+)
+
+
+def _openai_key_works(key: str) -> tuple[bool | None, str]:
+    """(True, ...) if OpenAI accepts the key, (False, reason) if it refuses, (None, reason) if unsure."""
+    from .openai_mcp import http_request
+
+    try:
+        http_request(key)("GET", "/models", None)
+        return True, "ok"
+    except RuntimeError as e:
+        return (False if " 401" in str(e) else None), str(e)
+
+
+def _openai_decision(reason: str) -> bool:
+    """Mother suggests OpenAI for part of the work: show why and ask. True to go ahead with it
+    (an OpenAI key is then available), False for a team without it."""
+    from .team import OPENAI_DOCS
+
+    typer.secho("\nMother suggests OpenAI for part of this work:", bold=True)
+    typer.echo(f"  {reason}")
+    typer.echo("  The agents with `mcp: openai` call OpenAI as a tool; they and everyone else still run on")
+    typer.echo(f"  Claude. OpenAI bills your key per call. How it works: {OPENAI_DOCS}")
+    typer.echo("  The agent checks what OpenAI offers when it works, and reports anything it cannot do.")
+    key, source = apikey.current_key(apikey.OPENAI_KEY_VAR)
+    if key:
+        typer.echo(f"  OpenAI key: {apikey.mask(key)} from {source}")
+    else:
+        typer.echo("  This needs an OpenAI API key: https://platform.openai.com/api-keys")
+    if not _confirm("Use OpenAI for this? (n: Mother plans the team without it)", default=True):
+        return False
+    if key:
+        if source == "environment":
+            typer.echo("  (The background service does not see your shell: add it to Hadley's env file too.)")
+        return True
+    typer.echo(f"It is kept in {paths.env_file()}, readable by you only, and never in the project file.")
+    while True:
+        key = _ask_secret("Paste your OpenAI API key (input is hidden; Enter: go on without OpenAI)")
+        if not key:
+            return False
+        ok, msg = _openai_key_works(key)
+        if ok is False:
+            typer.secho(f"✗ OpenAI refused the key: {msg}. Try again.", fg=typer.colors.RED)
+            continue
+        if ok is None:
+            typer.secho(f"! could not check the key ({msg}); storing it anyway.", fg=typer.colors.YELLOW)
+        apikey.save_key(key, apikey.OPENAI_KEY_VAR)
+        typer.secho(f"✓ OpenAI key {apikey.mask(key)} stored", fg=typer.colors.GREEN)
+        return True
+
+
 def _proposed_team(r: Run, project_text: str) -> str | None:
     """Mother proposes the team for her approved plan; the user approves it or asks for changes.
-    Returns the agents block, or None if the user gives up on her proposal."""
-    from .team import TeamError, propose
+    When she suggests OpenAI, the user decides on that first. Returns the agents block, or None if
+    the user gives up on her proposal."""
+    from .team import TeamError, propose, without_openai
 
     plan = project_files.plan_for_run(r) or ""
     block = feedback = None
+    no_openai = False
     while True:
         try:
-            block, project = _with_timer(
+            block, project, openai_reason = _with_timer(
                 "Mother is putting a team together for the plan",
                 lambda fb=feedback, prev=block: propose(
                     r.goal, plan, project_text, Path(r.workdir), feedback=fb, previous=prev
@@ -617,15 +673,23 @@ def _proposed_team(r: Run, project_text: str) -> str | None:
         except TeamError as e:
             typer.secho(str(e), fg=typer.colors.RED)
             return None
+        if openai_reason and no_openai:  # suggested again although the user said no: take it out
+            block, project = without_openai(block, project_text)
         typer.secho("\nMother's team:\n", bold=True)
         for line in project.tree_lines():
             typer.echo("  " + line)
         typer.echo()
+        if openai_reason and not no_openai and not _openai_decision(openai_reason):
+            no_openai = True
+            feedback = NO_OPENAI
+            continue
         if _confirm("Use this team?", default=True):
             return block
         feedback = _ask("What should change? (Enter: go back)")
         if not feedback:
             return None
+        if no_openai:
+            feedback += "\n" + NO_OPENAI
 
 
 def _edit_file(path: Path) -> bool:
@@ -648,7 +712,7 @@ def _team_step(store: Store, r: Run) -> bool:
     Mother propose one. Saves it in hadley.yaml and in the run. False if no team was chosen."""
     import yaml
 
-    from .team import replace_agents
+    from .team import replace_agents, uses_openai, with_openai_server
 
     path = Path(r.project_path)
     while True:
@@ -673,7 +737,9 @@ def _team_step(store: Store, r: Run) -> bool:
         if picked == "1":
             block = _proposed_team(r, path.read_text())
             if block is not None:
-                path.write_text(replace_agents(path.read_text(), block))
+                text = replace_agents(path.read_text(), block)
+                project = parse_project(yaml.safe_load(with_openai_server(text)))
+                path.write_text(with_openai_server(text) if uses_openai(project) else text)
                 project = parse_project(yaml.safe_load(path.read_text()))
                 break
         elif picked == "2":
@@ -1211,17 +1277,17 @@ def mcp_serve(job: int = typer.Option(..., help="Job id of the calling agent."))
 
 @app.command("openai-mcp")
 def openai_mcp(
-    model: str | None = typer.Option(
-        None, help="Model `ask` uses when a call names none. No default: then every call must."
-    ),
-    image_model: str | None = typer.Option(
-        None, help="Model `generate_image` uses when a call names none. No default: then every call must."
-    ),
+    model: str | None = typer.Option(None, help="Model for `ask` when a call names none."),
+    image_model: str | None = typer.Option(None, help="Model for `generate_image` when a call names none."),
+    speech_model: str | None = typer.Option(None, help="Model for `speak` when a call names none."),
+    transcribe_model: str | None = typer.Option(None, help="Model for `transcribe` when a call names none."),
     allow: list[str] = typer.Option(
         [], help="Only these models may be used (repeat, or comma-separated). Default: any model."
     ),
 ):
-    """Serve OpenAI to an agent over stdio: ask any model, generate images (use it in `mcp_servers`)."""
+    """Serve OpenAI to an agent over stdio (use it in `mcp_servers`): ask models, make images and
+    speech, transcribe, or call any OpenAI endpoint. No model is set by default: without one, the
+    agent names a current model in each call."""
     from .openai_mcp import serve
 
-    serve(model, image_model, allow)
+    serve(model, image_model, allow, speech_model, transcribe_model)

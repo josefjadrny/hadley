@@ -28,7 +28,7 @@
 ▌ USAGE LIMIT ...... crew hibernates, wakes when the window reopens.
 ▌ REBOOT ........... state restored from the log. Mission continues.
 ▌ AIRLOCK .......... each agent gets only its own tools and skills.
-▌ OUTSIDE HELP ..... OpenAI on call: images, second opinions. Crew stays on Claude.
+▌ OUTSIDE HELP ..... OpenAI on call: images, voices, transcripts. Crew stays on Claude.
 ▌ MANIFEST ......... one .hadley/ folder. Commit it, and anyone gets the same crew.
 ▌─────────────────────────────────────────────────────────────────────────────
 ```
@@ -70,7 +70,7 @@ run 3 (crm): done
 | One model does everything, from planning to typing code to checking its own work. | Each job goes to the agent built for it: a strong model plans and reviews, a cheaper one writes code and tests. |
 | You hit your usage limit at 2 a.m. and nothing happens until you're back. | The run pauses and resumes in the same conversations when the window reopens. |
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
-| Claude can't draw, and switching a whole team to another vendor just for pictures is a pain. | Need pretty images for your project? No problemo. One agent gets [OpenAI as a tool](#openai-as-a-tool) for images and second opinions, and the rest of the crew stays on your Claude subscription. |
+| Some jobs have a better tool than Claude (pictures, voice, transcripts), and switching a whole team to another vendor for that is a pain. | Need pretty images, a voice-over or a transcript? No problemo. Mother checks what OpenAI offers right now, and one agent gets [OpenAI as a tool](#openai-as-a-tool) while the rest of the crew stays on your Claude subscription. |
 | Agents either have no tools, or all of your tools, including your mail. | Each agent gets only the MCP servers it needs: a browser for the tester, nothing extra for the coder. |
 | You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time and approve before work starts. When she's unsure, she asks you instead of guessing. |
 | Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
@@ -169,7 +169,9 @@ hadley init
    ```
 
    Either way you see the whole tree (agents, models, who calls whom) and approve it. If Mother
-   proposes the team, you can tell her what to change.
+   proposes the team, you can tell her what to change. Where she feels Claude may struggle, she
+   checks what [OpenAI](#openai-as-a-tool) offers right now and may suggest it for one agent,
+   saying why. You choose with or without it.
 3. **The work.** Mother assigns each step of the plan to an agent; you confirm who does what (or
    ask for changes), then she delegates. She never does the work herself.
 
@@ -272,7 +274,7 @@ can always pass a run number explicitly.
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley auth [subscription\|api_key]` | Show or choose how your agents sign in, for all your projects |
 | `hadley api-key [--show\|--remove]` | Set, check or remove the API key used when agents sign in with an API key |
-| `hadley openai-mcp` | OpenAI as a tool for an agent: ask models, make images (see [OpenAI as a tool](#openai-as-a-tool)) |
+| `hadley openai-mcp` | OpenAI as a tool for an agent: images, speech, transcripts, other models (see [OpenAI as a tool](#openai-as-a-tool)) |
 | `hadley doctor` | Check the setup |
 | `hadley version` | Print the version |
 
@@ -384,12 +386,27 @@ Notes:
 
 ### OpenAI as a tool
 
-**Need pretty images for your project? No problemo.** Need a second opinion from another
-model? Also no problemo. Hire a designer for the crew. It keeps working on your Claude
-subscription like everyone else, and calls OpenAI only when it needs a picture or an outside
-view. A logo, hero images, icons in a matching set, a review of a screenshot: it saves the
-files in your project and moves on. OpenAI bills your key only for those calls, and you see
-every one.
+**Need pretty images for your project? No problemo.** A voice-over for the trailer? Subtitles
+for a recording? A second opinion from another model? Also no problemo. Where OpenAI has the
+better tool for a job, one agent gets OpenAI as a tool. It keeps working on your Claude
+subscription like everyone else, and calls OpenAI only for that part. A logo, icons in a
+matching set, narration, a transcript: it saves the files in your project and moves on. OpenAI
+bills your key only for those calls, and you see every one.
+
+**Mother suggests it herself.** When she puts the team together and feels Claude may struggle
+with part of the work, she checks what OpenAI offers right now. With your OpenAI key set, Hadley
+gives her OpenAI's live model list. With or without one, she can read OpenAI's pages on the web.
+There's no fixed list of cases: OpenAI's offer keeps changing. Where Claude does a job well, it
+stays on Claude. If she finds a clearly better fit, she proposes it for that agent, says which
+model and why, and asks: with OpenAI or without? That checking makes the team step take a few
+minutes.
+
+This is the only time you're asked; once the work runs, nothing asks you anything. Say yes and
+Hadley adds the server to the project file and tells the agent what Mother found. If you have no
+key yet, it links you to one and stores the key you paste. Say no and she plans the team
+without it.
+
+To set it up yourself:
 
 1. Add `OPENAI_API_KEY=sk-...` to Hadley's `env` file, `$HADLEY_HOME/env` (`hadley doctor`
    shows the folder).
@@ -399,33 +416,40 @@ every one.
    mcp_servers:
      openai:
        command: hadley
-       args: [openai-mcp, --model=gpt-5, --image-model=gpt-image-1]
+       args: [openai-mcp]
        env: {OPENAI_API_KEY: "${OPENAI_API_KEY}"}
 
    agents:
      designer:
-       purpose: Create the images the project needs and save them in assets/.
+       purpose: Create the images and voice-overs the project needs.
        mcp: [openai]          # only this agent can use OpenAI
    ```
 
 3. Run `hadley validate`. It checks the server's options and the key.
 
-The agent gets three tools:
+The agent's tools:
 
 | Tool | What it does |
 |---|---|
-| `ask` | Ask any OpenAI model anything. It can attach images from the workdir and follow up on an earlier answer. |
-| `generate_image` | Make an image and save it in the workdir. With `references`, it edits or builds on existing images (keep a logo, match a style). |
-| `list_models` | The model ids your key can use. |
+| `generate_image` | Make an image, or edit existing ones (keep a logo, match a style). |
+| `speak` | Text to speech: voice-overs, narration. |
+| `transcribe` | Audio or video to text, or to subtitles. |
+| `ask` | Ask any OpenAI model anything, with images if needed. |
+| `call_api` | Any other OpenAI endpoint, so whatever OpenAI offers next works without a Hadley update. |
+| `list_models` | The models your key can use, newest first. |
 
-- **There is no default model.** Set `--model` (for `ask`) and `--image-model`, or the agent
-  names `model` in each call. `--allow=a,b` limits which models it may use. The ids above are
-  examples; `list_models` shows the real ones.
+- **Always current models.** OpenAI's models change every few months, so Hadley names none.
+  The agent picks the newest fitting one from `list_models` in each call. To pin models
+  instead: `--model`, `--image-model`, `--speech-model`, `--transcribe-model`; `--allow=a,b`
+  limits which ones may be used.
 - **The key goes only to this server.** Agents never see `OPENAI_API_KEY`, even if you export
   it.
 - **Usage is tracked.** Each call shows in the log. The TUI and `hadley status RUN` sum the
-  tokens and images per model. There is no spending cap yet.
-- Files are read and saved only inside the workdir.
+  calls, tokens and images per model. There is no spending cap yet.
+- Files are read and saved only inside the workdir. `call_api` can't delete anything or
+  touch account settings.
+- **OpenAI's offer changes.** Its video API, for example, shut down in September 2026. The
+  agent checks what's there when it works, and reports if OpenAI can't do something.
 
 ---
 
@@ -504,6 +528,9 @@ Hadley is a local tool. You run it on your own machine, with your own account.
   shell command could still reach the folder. Only a sandbox gives hard isolation.
 - **Agents only get the MCP servers you give them.** Your own servers and connected accounts
   (mail, drive, calendar) stay out of reach unless an agent sets `inherit_mcp: true`.
+- **Mother reads the web while she puts the team together**, to check what OpenAI offers now.
+  That's read-only, her answer must be a valid team before you see it, and you approve every
+  OpenAI suggestion. An OpenAI key goes only to the OpenAI server, never to the agents.
 - **⚠ Agents act as your user.** Unattended agents can't answer permission prompts, so the
   starter file uses `permission_mode: bypassPermissions`, which lets agents run any command your
   user can. Run Hadley in a VM, a container or a dedicated user account, or narrow it down with
@@ -544,7 +571,7 @@ package and uploads it to PyPI.
 ## Roadmap
 
 - [ ] Agents working in parallel, each in its own git worktree
-- [x] OpenAI as a tool for any agent: images and second opinions ([details](#openai-as-a-tool))
+- [x] OpenAI as a tool for any agent: images, speech, transcripts, any endpoint ([details](#openai-as-a-tool))
 - [ ] More providers to run agents on: Anthropic API, OpenAI, Gemini; other CLIs such as Codex and Gemini CLI
 - [ ] Web UI on top of the same state
 - [ ] Budgets per run and per agent; approval gates for risky actions

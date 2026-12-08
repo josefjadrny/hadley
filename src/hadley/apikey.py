@@ -23,7 +23,8 @@ API_KEY_VAR = "ANTHROPIC_API_KEY"
 SUBSCRIPTION_HIDES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # Keys agents never see, whatever their sign-in. An MCP server that needs one gets it through its
 # own `env:` in the project file, so only that server holds it.
-HIDDEN_FROM_AGENTS = ("OPENAI_API_KEY",)
+OPENAI_KEY_VAR = "OPENAI_API_KEY"
+HIDDEN_FROM_AGENTS = (OPENAI_KEY_VAR,)
 AUTH_VAR = "HADLEY_AUTH"  # overrides the stored setting (handy in scripts and CI)
 AUTH_MODES = ("subscription", "api_key")
 DEFAULT_AUTH = "subscription"  # nothing is billed per token unless the user chose so
@@ -41,25 +42,25 @@ def _read_lines() -> list[str]:
     return f.read_text().splitlines() if f.is_file() else []
 
 
-def _is_key_line(line: str) -> bool:
+def _is_key_line(line: str, var: str = API_KEY_VAR) -> bool:
     name = line.strip().removeprefix("export ").partition("=")[0].strip()
-    return name == API_KEY_VAR
+    return name == var
 
 
-def stored_key() -> str | None:
+def stored_key(var: str = API_KEY_VAR) -> str | None:
     """The key in Hadley's env file, if any."""
     for line in _read_lines():
-        if _is_key_line(line) and not line.strip().startswith("#"):
+        if _is_key_line(line, var) and not line.strip().startswith("#"):
             value = line.partition("=")[2].strip().strip("'\"")
             return value or None
     return None
 
 
-def current_key() -> tuple[str | None, str]:
+def current_key(var: str = API_KEY_VAR) -> tuple[str | None, str]:
     """The key agents would get, and where it comes from ('environment', 'Hadley's env file' or '')."""
-    if os.environ.get(API_KEY_VAR):
-        return os.environ[API_KEY_VAR], "environment"
-    key = stored_key()
+    if os.environ.get(var):
+        return os.environ[var], "environment"
+    key = stored_key(var)
     return (key, f"Hadley's env file ({paths.env_file()})") if key else (None, "")
 
 
@@ -74,13 +75,13 @@ def _write_lines(lines: list[str]) -> None:
     os.replace(tmp, f)
 
 
-def save_key(key: str) -> None:
+def save_key(key: str, var: str = API_KEY_VAR) -> None:
     """Store the key in Hadley's env file, replacing an earlier one."""
     key = key.strip()
     if not key or any(c.isspace() for c in key):
         raise ValueError("that does not look like an API key")
-    lines = [line for line in _read_lines() if not _is_key_line(line)]
-    lines.append(f"{API_KEY_VAR}={key}")
+    lines = [line for line in _read_lines() if not _is_key_line(line, var)]
+    lines.append(f"{var}={key}")
     _write_lines(lines)
 
 

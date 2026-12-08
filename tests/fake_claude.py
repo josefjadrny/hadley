@@ -81,7 +81,12 @@ def propose_team(prompt):
     """Answer `hadley init`'s "let Mother propose a team" call."""
     changed = "wants changes" in prompt
     extra = "  sound-designer:\n    purpose: Make the sounds.\n    model: sonnet\n" if changed else ""
+    if "IMAGES" in prompt and "does not want OpenAI" not in prompt:  # a task that needs pictures
+        extra += "  artist:\n    purpose: Paint the game art.\n    model: sonnet\n    mcp: [openai]\n"
     text = TEAM.format(extra_call=", sound-designer" if changed else "", extra=extra)
+    if "artist:" in extra:
+        text = text.replace("can_call: [builder, checker", "can_call: [builder, checker, artist")
+        text = text.replace("```yaml\n", "```yaml\nopenai: Claude cannot paint; OpenAI makes the sprites.\n")
     out({"type": "result", "subtype": "success", "is_error": False, "result": text})
 
 

@@ -1286,6 +1286,7 @@ def test_openai_allow_list_and_missing_key(tmp_path):
     assert not sent
     no_key = OpenAITools(root=tmp_path, request=None)
     assert "OPENAI_API_KEY" in no_key.ask("hi", model="a")
+    assert "do not ask the user" in no_key.ask("hi", model="a")  # no questions once the run is going
     assert "OPENAI_API_KEY" in no_key.list_models()
 
 
@@ -1308,7 +1309,7 @@ def test_openai_refuses_paths_outside_workdir_and_reports_errors(tmp_path):
     assert "outside the working folder" in tools.generate_image("x", "/etc/a.png", model="m")
     assert "outside the working folder" in tools.ask("x", model="m", images=["/etc/passwd"])
     assert "does not exist" in tools.ask("x", model="m", images=["nope.png"])
-    assert ".png" in tools.generate_image("x", "a.gif", model="m")
+    assert ".png" in tools.generate_image("x", "a.bmp", model="m")
     assert not sent
     assert tools.generate_image("x", "a.png", model="m") == "ERROR: OpenAI returned 400: bad size"
     assert not (tmp_path / "a.png").exists()
@@ -1427,3 +1428,260 @@ def test_validate_checks_hadley_servers(tmp_path, monkeypatch):
     assert "No such option" in _hadley_server_problems(project(["openai-mcp", "--modle=m"], key))[0]
     assert "not a server" in _hadley_server_problems(project(["run"], key))[0]
     assert "OPENAI_API_KEY" in _hadley_server_problems(project(["openai-mcp"]))[0]
+
+
+# ---- Mother suggests OpenAI when the task needs it ------------------------------------
+
+
+def test_team_proposal_with_openai_reason(tmp_path):
+    import yaml
+
+    from hadley.team import _parse_proposal, uses_openai, with_openai_server, without_openai
+
+    block, reason = _parse_proposal(
+        "```yaml\nopenai: Claude cannot paint.\nagents:\n  mother:\n    purpose: lead\n    can_call: [artist]\n"
+        "  artist:\n    purpose: art\n    mcp: [openai]\n```"
+    )
+    assert reason == "Claude cannot paint." and block.startswith("agents:") and "openai:" not in block.split("\n")[0]
+    with pytest.raises(Exception, match="unexpected top-level"):
+        _parse_proposal("goal: x\nagents:\n  mother: {purpose: p}\n")
+
+    base = "version: 1\nname: x\n# mcp_servers:\n#   playwright: {}\nagents:\n  mother: {purpose: p}\n"
+    from hadley.team import replace_agents
+
+    text = with_openai_server(replace_agents(base, block))
+    p = parse_project(yaml.safe_load(text))
+    assert uses_openai(p) and p.mcp_servers["openai"].args == ["openai-mcp"]
+    assert "--model" not in text  # no model pinned: the agent picks a current one
+    assert with_openai_server(text) == text  # added once
+    other = "version: 1\nname: x\nmcp_servers:\n  web:\n    type: http\n    url: https://x.test\n" + block
+    both = parse_project(yaml.safe_load(with_openai_server(other)))
+    assert set(both.mcp_servers) == {"web", "openai"}
+
+    stripped, project = without_openai(block, base)
+    assert not uses_openai(project) and "mcp" not in yaml.safe_load(stripped)["agents"]["artist"]
+
+
+def _team_cli(env, monkeypatch, answers):
+    import hadley.cli as cli
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    d = env / "proj"
+    # task, no plan, sign-in: subscription, approve Mother's plan, team: Enter = Mother proposes,
+    # then the answers about OpenAI and the team
+    res = _cli(["init", str(d)], env, monkeypatch, input="PLAN - [ ] paint the IMAGES\n\n1\ny\n\n" + answers)
+    assert res.exit_code == 0, res.output
+    return res.output, (d / ".hadley" / "hadley.yaml").read_text()
+
+
+def test_mother_suggests_openai_and_the_user_says_no(env, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    out, text = _team_cli(env, monkeypatch, "n\ny\n")  # no OpenAI; then accept the new team
+    assert "Mother suggests OpenAI" in out and "Claude cannot paint" in out and "#openai-as-a-tool" in out
+    assert "platform.openai.com/api-keys" in out  # no key yet: where to get one
+    p = parse_project(__import__("yaml").safe_load(text))
+    assert "artist" not in p.agents and "openai" not in p.mcp_servers  # Mother planned again without it
+
+
+def test_mother_suggests_openai_and_the_user_has_a_key(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-1234567890")
+    out, text = _team_cli(env, monkeypatch, "y\ny\n")
+    assert "OpenAI key: sk-open" in out
+    p = parse_project(__import__("yaml").safe_load(text))
+    assert p.agents["artist"].mcp == ["openai"] and p.mcp_servers["openai"].env == {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}"
+    }
+
+
+def test_mother_suggests_openai_and_the_user_pastes_a_key(env, monkeypatch):
+    import hadley.cli as cli
+    from hadley import apikey
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    keys = iter(["sk-bad", "sk-openai-good-123456"])
+    monkeypatch.setattr(cli, "_ask_secret", lambda text: next(keys))
+    monkeypatch.setattr(cli, "_openai_key_works", lambda k: (k != "sk-bad", "OpenAI returned 401: Incorrect API key"))
+    out, text = _team_cli(env, monkeypatch, "y\ny\n")
+    assert "refused the key" in out and "OpenAI key sk-open" in out
+    assert apikey.stored_key(apikey.OPENAI_KEY_VAR) == "sk-openai-good-123456"
+    assert apikey.stored_key() is None  # the Anthropic key slot is untouched
+    assert "artist" in parse_project(__import__("yaml").safe_load(text)).agents
+
+
+def test_a_declined_openai_suggestion_is_not_asked_again(env, monkeypatch):
+    import hadley.team as team
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    real = team.propose
+
+    def stubborn(*a, **kw):  # Mother keeps adding OpenAI although the user said no
+        kw["feedback"] = None
+        return real(*a, **kw)
+
+    monkeypatch.setattr(team, "propose", stubborn)
+    out, text = _team_cli(env, monkeypatch, "n\ny\n")
+    assert out.count("Mother suggests OpenAI") == 1
+    p = parse_project(__import__("yaml").safe_load(text))
+    assert p.agents["artist"].mcp == [] and "openai" not in p.mcp_servers
+
+
+def test_list_models_newest_first(tmp_path):
+    reply = {"data": [{"id": "old", "created": 1600000000}, {"id": "new", "created": 1800000000}, {"id": "x"}]}
+    tools, _ = _openai(tmp_path, reply)
+    out = tools.list_models()
+    assert out.index("new  (2027-01-15)") < out.index("old  (2020-09-13)") < out.index("x")
+
+
+def test_openai_speak_saves_audio(tmp_path):
+    from hadley.openai_mcp import Raw
+
+    tools, sent = _openai(tmp_path, Raw(b"ID3audio", "audio/mpeg"), speech_model="tts-x")
+    out = tools.speak("Welcome aboard", "audio/intro.mp3", voice="v1", instructions="calm")
+    assert out.startswith("Saved audio/intro.mp3") and "voice v1" in out
+    assert (tmp_path / "audio" / "intro.mp3").read_bytes() == b"ID3audio"
+    method, path, body, files = sent[0]
+    assert (method, path, files) == ("POST", "/audio/speech", None)
+    assert body == {
+        "model": "tts-x",
+        "input": "Welcome aboard",
+        "voice": "v1",
+        "response_format": "mp3",
+        "instructions": "calm",
+    }
+    assert "must end in" in tools.speak("x", "a.txt", voice="v1")
+    assert "--speech-model" in _openai(tmp_path, None)[0].speak("x", "a.mp3", voice="v1")
+
+
+def test_openai_transcribe_uploads_and_saves(tmp_path):
+    from hadley.openai_mcp import Raw
+
+    (tmp_path / "talk.m4a").write_bytes(b"AUDIO")
+    tools, sent = _openai(tmp_path, {"text": "hello crew", "usage": {"input_tokens": 50, "output_tokens": 5}})
+    out = tools.transcribe("talk.m4a", model="stt-x", language="en")
+    assert out == "hello crew"
+    method, path, fields, files = sent[0]
+    assert (method, path) == ("POST", "/audio/transcriptions") and fields == {"model": "stt-x", "language": "en"}
+    assert files == [("file", "talk.m4a", b"AUDIO", "audio/mp4")]
+
+    subs, _ = _openai(tmp_path, Raw(b"1\n00:00:00,000 --> 00:00:01,000\nhello\n", "text/plain"))
+    out = subs.transcribe("talk.m4a", model="stt-x", response_format="srt", save_to="talk.srt")
+    assert out.startswith("Saved talk.srt") and "hello" in out
+    assert (tmp_path / "talk.srt").read_text().startswith("1\n")
+    assert "does not exist" in tools.transcribe("nope.mp3", model="stt-x")
+    assert "outside the working folder" in tools.transcribe("../x.mp3", model="stt-x")
+
+
+def test_openai_call_api_reaches_any_endpoint_safely(tmp_path):
+    from hadley.openai_mcp import Raw
+
+    tools, sent = _openai(tmp_path, {"id": "v1", "status": "queued", "blob": "A" * 5000})
+    out = tools.call_api("post", "/v1/videos", {"model": "vid-x", "prompt": "a fox"})
+    assert sent[0][:3] == ("POST", "/videos", {"model": "vid-x", "prompt": "a fox"})
+    assert '"status": "queued"' in out and "5,000 characters left out" in out and "AAAA" not in out
+    tools.call_api("GET", "videos/v1", {"ignored": 1})
+    assert sent[1][:3] == ("GET", "/videos/v1", None)
+
+    raw, _ = _openai(tmp_path, Raw(b"MP4DATA", "video/mp4"))
+    out = raw.call_api("GET", "/videos/v1/content")
+    saved = next((tmp_path / "openai-output").iterdir())
+    assert saved.read_bytes() == b"MP4DATA" and saved.suffix == ".mp4" and "video/mp4" in out
+    assert raw.call_api("GET", "/videos/v1/content", save_to="clips/fox.mp4").startswith("Saved clips/fox.mp4")
+
+    (tmp_path / "in.png").write_bytes(b"PNG")
+    tools.call_api("POST", "/images/edits", {"model": "m", "prompt": "p"}, files={"image[]": ["in.png"]})
+    assert sent[-1][3] == [("image[]", "in.png", b"PNG", "image/png")]
+
+    refused, none = _openai(tmp_path, {}, allowed=["ok"])
+    assert "must be one of" in refused.call_api("DELETE", "/files/f1")
+    assert "administration" in refused.call_api("GET", "/organization/users")
+    assert "API path" in refused.call_api("GET", "https://evil.test/x")
+    assert "not allowed" in refused.call_api("POST", "/responses", {"model": "other"})
+    assert "outside the working folder" in refused.call_api("POST", "/x", {}, files={"f": "../etc"})
+    assert "files need method POST" in refused.call_api("GET", "/x", None, files={"f": "in.png"})
+    assert not none
+
+
+def test_openai_usage_event_for_calls_without_tokens(env, tmp_path, monkeypatch):
+    from hadley.openai_mcp import Raw, hadley_usage_sink
+
+    store, run = make_run(env, "x")
+    monkeypatch.setenv("HADLEY_RUN_ID", str(run.id))
+    monkeypatch.setenv("HADLEY_JOB_ID", str(store.jobs_for_run(run.id)[0].id))
+    tools, _ = _openai(tmp_path, Raw(b"a", "audio/mpeg"), on_usage=hadley_usage_sink())
+    tools.speak("hi", "a.mp3", voice="v", model="tts-x")
+    assert any(e.text == "OpenAI speech · tts-x · 1 call" for e in store.events(run.id))
+
+
+def test_mother_checks_openai_live_with_a_key(env, monkeypatch):
+    import hadley.openai_mcp as om
+    from hadley.team import openai_live
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert "No OpenAI key is set" in openai_live()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+
+    def fake_http(key):
+        assert key == "sk-o"
+        return lambda *a: {"data": [{"id": "old-x", "created": 1600000000}, {"id": "new-y", "created": 1800000000}]}
+
+    monkeypatch.setattr(om, "http_request", fake_http)
+    live = openai_live()
+    assert live.index("new-y (2027-01-15)") < live.index("old-x (2020-09-13)")
+
+    def down(key):
+        def fail(*a):
+            raise RuntimeError("could not reach OpenAI: offline")
+
+        return fail
+
+    monkeypatch.setattr(om, "http_request", down)
+    assert "could not list" in openai_live() and "offline" in openai_live()
+
+
+def test_team_proposal_prompt_is_neutral_and_may_research(env, monkeypatch):
+    import subprocess
+
+    import hadley.team as team
+
+    seen = {}
+
+    def fake_run(cmd, input, **kw):
+        seen["cmd"], seen["prompt"] = cmd, input
+        text = "```yaml\nagents:\n  mother:\n    purpose: lead\n    can_call: [coder]\n  coder:\n    purpose: code\n```"
+        result = json.dumps({"type": "result", "is_error": False, "result": text})
+        return subprocess.CompletedProcess(cmd, 0, stdout=result + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(team, "openai_live", lambda: "LIVE-LIST-HERE")
+    block, project, reason = team.propose("goal", "plan", "version: 1\nname: x\nagents: {}\n", env)
+    assert reason is None and project.has_team
+    assert "WebSearch,WebFetch" in seen["cmd"]
+    prompt = seen["prompt"]
+    assert "LIVE-LIST-HERE" in prompt and "preferring Claude out of habit" in prompt
+    assert "Where Claude does a job well, keep it on Claude" in prompt and "clearly better" in prompt
+
+
+def test_openai_agent_learns_why_it_has_openai(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-1234567890")
+    import hadley.team as team
+
+    monkeypatch.setattr(team, "openai_live", lambda: "live")
+    out, text = _team_cli(env, monkeypatch, "y\ny\n")
+    p = parse_project(__import__("yaml").safe_load(text))
+    assert p.agents["artist"].instructions.startswith("Mother gave you OpenAI as a tool for this: Claude cannot paint")
+    assert "list_models" in p.agents["artist"].instructions
+
+
+def test_stripped_openai_takes_the_note_too():
+    import yaml
+
+    from hadley.team import with_openai_note, without_openai
+
+    block = (
+        "agents:\n  mother: {purpose: p, can_call: [artist]}\n"
+        "  artist:\n    purpose: a\n    instructions: Be bold.\n    mcp: [openai]\n"
+    )
+    noted = with_openai_note(block, "Pictures.")
+    assert "Be bold.\n\nMother gave you OpenAI" in yaml.safe_load(noted)["agents"]["artist"]["instructions"]
+    stripped, _ = without_openai(noted, "version: 1\nname: x\nagents: {}\n")
+    assert yaml.safe_load(stripped)["agents"]["artist"]["instructions"] == "Be bold."
