@@ -354,6 +354,10 @@ class Engine:
         """Apply the user's decisions since Mother's last turn; return what to tell her, in order."""
         notes = []
         r = self.store.get_run(run.id)
+        if r.plan_feedback:
+            # the user did not approve the plan and said what to change: Mother revises it
+            notes.append(prompts.plan_changes_requested(r.plan_feedback))
+            self.store.update_run(r.id, plan_feedback=None, plan_state=None)
         if r.team_state == "assigning" and r.plan_state == "approved":
             # the user confirmed who does which step: the work starts
             notes.append(prompts.ASSIGNMENTS_CONFIRMED)

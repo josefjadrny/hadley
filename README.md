@@ -147,21 +147,25 @@ hadley init
 
 `hadley init` asks for the task and whether you already have a plan, then it goes in this order:
 
-1. **The plan.** Mother writes it (or you bring your own) and you approve it. While planning,
-   Mother thinks only about the work, not about who will do it.
+1. **The plan.** Mother writes it (or you bring your own) and you approve it, or say what to
+   change and she revises it until you're happy. While planning, Mother thinks only about the
+   work, not about who will do it.
 2. **The team.** Only now: who carries out the plan?
 
    ```text
    Who should carry out the plan?
-     1) I'll specify the team (opens hadley.yaml in your editor)
-     2) Mother specifies the team
+     1) Mother puts the team together (you approve it)
+     2) I'll specify the team (opens hadley.yaml in your editor)
    Team [1-2, Enter = 1]:
    ```
 
    Either way you see the whole tree (agents, models, who calls whom) and approve it. If Mother
    proposes the team, you can tell her what to change.
-3. **The work.** Mother assigns each step of the plan to an agent and delegates. She never does
-   the work herself.
+3. **The work.** Mother assigns each step of the plan to an agent; you confirm who does what (or
+   ask for changes), then she delegates. She never does the work herself.
+
+At every step Hadley says what is happening now and what comes next. Every question has a
+default, so pressing Enter all the way through is fine.
 
 - **Mother is unsure?** She asks you right there in the terminal, then continues. (For background
   runs: `hadley status` shows her question and `hadley answer "…"` replies.)
@@ -175,8 +179,9 @@ write the file yourself? Press Enter at the first question, then edit `goal:` an
 - **Want your own team?** Edit `agents:` in `.hadley/hadley.yaml`. See [the project file](#the-project-file).
 - **Want an agent to use a browser or another tool?** Add an MCP server under `mcp_servers` and
   list it in that agent's `mcp`. See [the project file](#the-project-file).
-- **Want to change the plan before approving?** Answer "n" when Mother shows it, edit
-  `.hadley/plan.md`, then approve with `hadley resume`. (`plan_approval: true` in the project file
+- **Don't like the plan?** Answer "n" when Mother shows it and say what to change: she revises it
+  and shows you the new version. Or press Enter there to stop, edit `.hadley/plan.md` yourself and
+  review it again with `hadley resume`. From another terminal: `hadley plan --change "…"`. (`plan_approval: true` in the project file
   turns this review on; `hadley init` sets it for you.)
 - **Bringing your own plan later?** `hadley run --plan my-plan.md`.
 - **Want to stop?** Press **Ctrl-C** at any time. Everything is saved, and `hadley resume`
@@ -246,12 +251,12 @@ can always pass a run number explicitly.
 | `hadley init [dir] [-t coding\|research] [-g TASK] [--plan FILE] [--no-input]` | Create `.hadley/hadley.yaml`, ask for the task and an optional plan, and start: plan, then team, then work. `-t` puts a ready-made team in the file; `--no-input` only creates the file |
 | `hadley validate [dir]` | Check the project file, show the agent tree, and check Claude Code and MCP variables |
 | `hadley run [dir] [-g TASK] [-d] [--plan FILE] [--from-plan]` | Start a run. `-g` overrides `goal:`, `-d` hands it to the service, `--plan` starts from your own plan, `--from-plan` carries out `.hadley/plan.md` (both count as approved) |
-| `hadley plan [run]` | Show Mother's plan |
+| `hadley plan [run] [--change "…"]` | Show Mother's plan, or ask her to change the plan waiting for you |
 | `hadley answer ["TEXT"] [-r RUN]` | Answer Mother's question (asks for it if left out); the run continues |
 | `hadley status [run] [-a]` | List runs (`-a`: all projects), or show one run's job tree and cost |
 | `hadley logs [run] [-f] [-n N]` | Show the last N events; `-f` keeps following |
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
-| `hadley resume [run] [-d]` | Resume a paused or interrupted run; approves a plan that's waiting; retries a failed run |
+| `hadley resume [run] [-d]` | Resume a paused or interrupted run; shows a plan that's waiting for approval (approves it without a terminal); retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
 | `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), job tree, plan and log. Enter on an agent filters the log |
 | `hadley service install\|uninstall\|status` | Manage the background service |
@@ -415,7 +420,7 @@ Notes:
 | **A report is very long** | Agents are asked to keep reports short and put details in files. Anything over `limits.max_report_chars` is cut off, so one report can't fill Mother's context. |
 | **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
 | **Mother has a question** (`interactive: true`) | The run pauses. In `hadley run` you answer right in the terminal; otherwise `hadley status` shows the question and `hadley answer "…"` replies. Mother continues in the same conversation. With `interactive: false` she never asks and lists her assumptions in the report. |
-| **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. In `hadley run` she shows it and Enter approves; otherwise `hadley resume` (or `a` in the TUI) approves. She re-reads the plan, including your edits. |
+| **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. In `hadley run` she shows it and Enter approves ("n" lets you say what to change); otherwise `hadley resume` (or `a` in the TUI) approves. She re-reads the plan, including your edits. |
 | **A run finishes or is cancelled** | Its plan and final report move to `.hadley/runs/<id>/`, so the next run starts fresh. Reuse an old plan with `hadley run --plan .hadley/runs/<id>/plan.md`. A failed run keeps its plan in place: `hadley resume` retries it, `hadley run --from-plan` starts over from it. |
 
 ---

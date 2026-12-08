@@ -150,6 +150,16 @@ PLAN_APPROVED = (
 )
 
 
+def plan_changes_requested(feedback: str) -> str:
+    return (
+        "[Hadley] The user did not approve your plan yet and asks for these changes:\n\n"
+        f"{feedback.strip()}\n\n"
+        "Read the plan with `plan_read` (they may have edited it), revise it, and save it again with "
+        "`plan_write`. Then end your turn with a one-line summary of what you changed: the user "
+        "reviews the new version. Do not start the work yet."
+    )
+
+
 def from_plan(goal: str) -> str:
     return (
         f"{goal.rstrip()}\n\n"

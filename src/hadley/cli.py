@@ -246,23 +246,66 @@ def _run_engine_foreground(run_id: int, lock=None) -> None:
             if _prompt_answer(store, r):
                 continue
         elif r.plan_state == "pending":
-            text = project_files.plan_for_run(r) or "(empty plan)"
-            assigning = r.team_state == "assigning"
-            typer.secho("\nWho does what:\n" if assigning else "\nMother's plan:\n", bold=True)
-            typer.echo(text.rstrip())
-            typer.echo()
-            if _confirm("Start the work with this plan?" if assigning else "Approve this plan?", default=True):
-                _approve_plan(store, r)
+            decision = _review_plan(store, r)
+            if decision == "changes":
+                continue
+            if decision == "approved":
                 r = store.get_run(run_id)
                 if r.team_state == "planning" and not _team_step(store, r):
                     break
+                _announce_next(store.get_run(run_id))
                 store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
                 continue
         elif r.team_state == "planning" and r.plan_state in ("approved", "active") and _team_step(store, r):
+            _announce_next(store.get_run(run_id))
             store.update_run(r.id, status="running", paused_until=None, pause_reason=None)
             continue
         break
     _print_summary(store.get_run(run_id))
+
+
+def _step(text: str) -> None:
+    """Say what happens now (and what comes next), so the user always knows where the run is."""
+    typer.secho(f"\n▸ {text}", fg=typer.colors.CYAN, bold=True)
+
+
+def _announce_next(r: Run) -> None:
+    """After the user's decision: what Mother does now, and what the user sees next."""
+    if r.team_state == "chosen":
+        _step("Mother assigns the plan's steps to her team. Next: you confirm who does what.")
+    elif r.team_state == "assigning":
+        _step("The work starts: Mother delegates the steps to her team.")
+    else:
+        _step("Mother carries out the plan.")
+
+
+def _request_plan_changes(store: Store, r: Run, feedback: str) -> None:
+    """The user did not approve the plan: Mother revises it with their feedback."""
+    store.update_run(
+        r.id, plan_feedback=feedback.strip(), plan_state=None, status="running", paused_until=None, pause_reason=None
+    )
+    store.add_event(r.id, None, "info", "the user asked for plan changes: " + " ".join(feedback.split())[:200])
+
+
+def _review_plan(store: Store, r: Run) -> str:
+    """Show the plan waiting for the user and ask about it. Returns "approved", "changes" (sent to
+    Mother, who revises it) or "later" (nothing decided; the run keeps waiting)."""
+    assigning = r.team_state == "assigning"
+    typer.secho("\nWho does what:\n" if assigning else "\nMother's plan:\n", bold=True)
+    typer.echo((project_files.plan_for_run(r) or "(empty plan)").rstrip())
+    typer.echo()
+    if _confirm("Start the work with this plan?" if assigning else "Approve this plan?", default=True):
+        _approve_plan(store, r)
+        return "approved"
+    path = project_files.plan_path(project_files.hadley_dir_of(r))
+    typer.echo(f"Tell Mother what to change, or press Enter to stop here (e.g. to edit {path} yourself).")
+    feedback = _ask("What should Mother change?")
+    if not feedback:
+        typer.secho("The plan is not approved; the run waits for you.", fg=typer.colors.YELLOW)
+        return "later"
+    _request_plan_changes(store, r, feedback)
+    _step("Mother is revising the plan with your feedback. Next: you review the new version here.")
+    return "changes"
 
 
 def _approve_plan(store: Store, r: Run) -> None:
@@ -282,17 +325,21 @@ def _print_summary(run: Run) -> None:
     elif _open_question(run):
         _show_question(run)
         typer.echo('answer with: hadley answer "…"   (or `hadley answer` to type it)')
-    elif run.team_state == "planning" and run.status == "paused":
-        typer.echo("Mother's plan is ready. In a terminal, approve it and choose the team with:")
-        typer.echo(f"  hadley resume {run.id}")
-    elif run.plan_state == "pending" and run.team_state == "assigning":
-        typer.echo("Mother assigned the steps to her team:")
-        typer.echo(f"  hadley plan {run.id}      see who does what (edit .hadley/plan.md if you like)")
-        typer.echo(f"  hadley resume {run.id}    confirm, and the work starts")
     elif run.plan_state == "pending":
-        typer.echo("Mother's plan is ready for your review:")
-        typer.echo(f"  hadley plan {run.id}      read it (edit .hadley/plan.md if you like)")
-        typer.echo(f"  hadley resume {run.id}    approve it and continue")
+        what = "Mother assigned the steps to her team" if run.team_state == "assigning" else "Mother's plan is ready"
+        then = {"planning": "choose the team", "assigning": "the work starts"}.get(run.team_state, "she continues")
+        typer.echo(f"{what}; it waits for your review. Next, one of:")
+        typer.echo(f"  hadley resume {run.id}                review it: approve it ({then}) or ask for changes")
+        typer.echo(f'  hadley plan {run.id} --change "…"     ask Mother to change it')
+        plan_file = project_files.plan_path(project_files.hadley_dir_of(run))
+        typer.echo(f"  edit {plan_file} yourself, then hadley resume {run.id}")
+        typer.echo(f"  hadley cancel {run.id}                drop the run")
+    elif run.plan_feedback:
+        typer.echo("Mother has not revised the plan yet. Continue (she revises it, then you review it):")
+        typer.echo(f"  hadley resume {run.id}")
+    elif run.team_state == "planning" and run.status == "paused":
+        typer.echo("Mother's plan is approved. In a terminal, choose the team with:")
+        typer.echo(f"  hadley resume {run.id}")
     elif run.status in ("running", "queued", "paused"):
         typer.echo(f"continue with: hadley resume {run.id}")
 
@@ -570,18 +617,18 @@ def _team_step(store: Store, r: Run) -> bool:
             if _confirm("Use this team?", default=True):
                 break
         typer.echo("\nWho should carry out the plan?")
-        typer.echo("  1) I'll specify the team (opens hadley.yaml in your editor)")
-        typer.echo("  2) Mother specifies the team")
+        typer.echo("  1) Mother puts the team together (you approve it)")
+        typer.echo("  2) I'll specify the team (opens hadley.yaml in your editor)")
         picked = _ask("Team [1-2, Enter = 1]") or "1"
         if picked == "1":
-            if not _edit_file(path):
-                return False
-        elif picked == "2":
             block = _proposed_team(r, path.read_text())
             if block is not None:
                 path.write_text(replace_agents(path.read_text(), block))
                 project = parse_project(yaml.safe_load(path.read_text()))
                 break
+        elif picked == "2":
+            if not _edit_file(path):
+                return False
         else:
             typer.secho("choose 1 or 2", fg=typer.colors.RED)
     # plan_state goes back to None: Mother writes the assigned plan, and the user confirms it
@@ -720,13 +767,18 @@ def run(
     # claim the run at once, so a running service does not pick it up first
     lock = None if detach else try_lock(paths.run_lock_path(r.id))
     typer.secho(f"run {r.id} created for project '{p.name}' (workdir {lp.workdir})", fg=typer.colors.CYAN)
-    if planning and from_plan and not _team_step(store, r):
-        # the plan is given: the team comes next, before any work
-        store.update_run(r.id, status="paused", pause_reason="choose the team: hadley resume")
-        if lock:
-            lock.close()
-        _print_summary(store.get_run(r.id))
-        return
+    if planning and from_plan:
+        _step("The plan is given. First: choose who carries it out.")
+        if not _team_step(store, r):
+            # the plan is given: the team comes next, before any work
+            store.update_run(r.id, status="paused", pause_reason="choose the team: hadley resume")
+            if lock:
+                lock.close()
+            _print_summary(store.get_run(r.id))
+            return
+        _announce_next(store.get_run(r.id))
+    elif planning:
+        _step("Mother writes the plan; nothing is changed yet. Next: you review it, then choose her team.")
     if detach:
         if not daemon_running():
             typer.secho(
@@ -801,20 +853,40 @@ def job_tree_lines(jobs: list[Job], label=lambda name: name) -> list[str]:
 
 
 @app.command()
-def plan(run_id: int | None = typer.Argument(None, help="Run id (default: latest run of this project).")):
-    """Show Mother's plan."""
+def plan(
+    run_id: int | None = typer.Argument(None, help="Run id (default: latest run of this project)."),
+    change: str | None = typer.Option(
+        None, "--change", "-c", help="Don't approve the plan waiting for you: tell Mother what to change."
+    ),
+    detach: bool = typer.Option(False, "--detach", "-d", help="With --change: leave it to the background service."),
+):
+    """Show Mother's plan, or ask her to change it."""
     store = _store()
     r = _resolve_run(store, run_id)
+    if change is not None:
+        if r.plan_state != "pending":
+            _err(f"run {r.id} has no plan waiting for your review")
+        if not change.strip():
+            _err("say what should change")
+        _request_plan_changes(store, r, change)
+        typer.secho("sent to Mother", fg=typer.colors.GREEN)
+        if detach or daemon_running() or run_claimed(r.id):
+            typer.echo(f"She revises the plan, then it waits for your review. Follow with: hadley logs -f {r.id}")
+            return
+        _step("Mother is revising the plan with your feedback. Next: you review the new version.")
+        _run_engine_foreground(r.id)
+        return
     text = project_files.plan_for_run(r)
-    state = {"pending": "  (waiting for your approval: `hadley resume` approves)"}.get(r.plan_state or "", "")
+    state = {"pending": "  (waiting for your review)"}.get(r.plan_state or "", "")
     typer.secho(f"plan of run {r.id} · {r.name} · {r.status}{state}\n", bold=True)
     if not text:
         typer.echo("(Mother has not written a plan yet)")
         return
     typer.echo(text.rstrip())
     if r.plan_state == "pending":
-        typer.echo(f"\nEdit it in {project_files.plan_path(project_files.hadley_dir_of(r))} if you like,")
-        typer.echo(f"then approve with: hadley resume {r.id}")
+        typer.echo(f"\nApprove it (or ask for changes) with: hadley resume {r.id}")
+        typer.echo(f'Ask Mother to change it:              hadley plan {r.id} --change "…"')
+        typer.echo(f"Or edit {project_files.plan_path(project_files.hadley_dir_of(r))} yourself first.")
 
 
 @app.command()
@@ -845,7 +917,8 @@ def resume(
     run_id: int | None = typer.Argument(None, help="Run id (default: latest)."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Leave it to the background service."),
 ):
-    """Resume a paused or interrupted run (this also approves a plan waiting for approval)."""
+    """Resume a paused or interrupted run. A plan waiting for you is shown for approval (without a
+    terminal, it is approved)."""
     store = _store()
     r = _resolve_run(store, run_id)
     if r.status in ("done", "failed", "cancelled"):
@@ -863,7 +936,13 @@ def resume(
         if not (_interactive() and _setup_api_key()):
             _err(problem)
     if r.plan_state == "pending":
-        _approve_plan(store, r)
+        if not _interactive():
+            _approve_plan(store, r)
+        else:
+            decision = _review_plan(store, r)
+            if decision == "later":
+                _print_summary(store.get_run(r.id))
+                raise typer.Exit(0)
         r = store.get_run(r.id)
     if r.team_state == "planning" and r.plan_state in ("approved", "active"):
         if _interactive():

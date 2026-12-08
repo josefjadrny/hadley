@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS runs (
     question      TEXT,
     answer        TEXT,
     team_state    TEXT,
+    plan_feedback TEXT,
     result        TEXT,
     error         TEXT,
     created_at    REAL NOT NULL,
@@ -102,6 +103,8 @@ class Run:
     # team_state: "planning" (Mother plans, no team yet) → "chosen" (tell her the team) → "assigning"
     # (she puts names on the steps; the user confirms) → "ready" (she delegates)
     team_state: str | None
+    # the user's requested changes to the plan, until they are delivered to Mother
+    plan_feedback: str | None
     result: str | None
     error: str | None
     created_at: float
@@ -167,7 +170,7 @@ class Store:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(runs)")}
         if "plan_state" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN plan_state TEXT")
-        for col in ("question", "answer", "team_state"):
+        for col in ("question", "answer", "team_state", "plan_feedback"):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 

@@ -835,8 +835,8 @@ def test_init_with_own_plan(env, monkeypatch):
     mine.write_text("- [ ] step one\n- [ ] step two\n")
     d = env / "proj"
     res = _cli(
-        ["init", str(d)], env, monkeypatch, input=f"\n{mine}\n1\n2\ny\n"
-    )  # no task, my plan, sign-in: subscription, team: Mother specifies, accept
+        ["init", str(d)], env, monkeypatch, input=f"\n{mine}\n1\n\ny\n"
+    )  # no task, my plan, sign-in: subscription, team: Enter = Mother specifies, accept
     assert res.exit_code == 0, res.output
     r = Store().list_runs(limit=1)[0]
     assert (d / ".hadley" / "runs" / str(r.id) / "plan.md").read_text().startswith("- [ ] step one")
@@ -936,6 +936,49 @@ async def test_assigned_plan_is_confirmed_before_the_work(env):
     assert "confirmed who does which step" in last["prompt"] and "mcp__hadley__delegate" in last["allowed"]
 
 
+async def test_plan_changes_reach_mother_and_she_plans_again(env):
+    from hadley.cli import _request_plan_changes
+
+    store, run = make_run(env, "PLAN - [ ] build it\nDELEGATE coder go", team_state="planning")
+    await drive(store, run.id)
+    r = store.get_run(run.id)
+    assert r.status == "paused" and r.plan_state == "pending"
+
+    _request_plan_changes(store, r, "add a test step")  # the user said no, and what to change
+    r = store.get_run(run.id)
+    assert r.status == "running" and r.plan_state is None and r.plan_feedback == "add a test step"
+    await drive(store, run.id)
+    last = [c for c in calls(env) if c["agent"] == "mother"][-1]
+    assert last["resumed"] and "add a test step" in last["prompt"] and "Do not start the work" in last["prompt"]
+    assert "mcp__hadley__delegate" not in last["allowed"]
+    assert store.get_run(run.id).plan_feedback is None
+
+
+def test_rejected_plan_says_what_to_do_next(env, monkeypatch):
+    import hadley.cli as cli
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    store, run = make_run(env, "PLAN - [ ] build it", team_state="planning")
+    store.update_run(run.id, plan_state="pending", status="paused", pause_reason="review")
+    (env / ".hadley" / "plan.md").write_text("- [ ] build it\n")
+    res = _cli(["resume", str(run.id)], env, monkeypatch, input="n\n\n")  # no, and no feedback
+    assert res.exit_code == 0, res.output
+    assert "waits for you" in res.output and f"hadley plan {run.id} --change" in res.output
+    assert f"hadley resume {run.id}" in res.output and f"hadley cancel {run.id}" in res.output
+    assert store.get_run(run.id).plan_state == "pending"
+
+
+def test_plan_change_command(env, monkeypatch):
+    store, run = make_run(env, "x", team_state="planning")
+    res = _cli(["plan", str(run.id), "--change", "smaller"], env, monkeypatch)
+    assert res.exit_code == 1 and "no plan waiting" in res.output
+    store.update_run(run.id, plan_state="pending", status="paused")
+    res = _cli(["plan", str(run.id), "--change", "smaller", "-d"], env, monkeypatch)
+    assert res.exit_code == 0, res.output
+    r = store.get_run(run.id)
+    assert r.plan_feedback == "smaller" and r.plan_state is None and r.status == "running"
+
+
 async def test_no_delegating_while_planning(env):
     store, run = make_run(env, "DELEGATE coder sneaky", team_state="planning")
     await drive(store, run.id)
@@ -967,8 +1010,8 @@ def test_team_step_i_specify_the_team(env, monkeypatch):
     mine = env / "plan.md"
     mine.write_text("- [ ] build\n")
     d = env / "proj"
-    # task, my plan, sign-in: subscription, team: Enter = I'll specify (editor), then accept the team shown
-    res = _cli(["init", str(d)], env, monkeypatch, input=f"make it\n{mine}\n1\n\ny\n")
+    # task, my plan, sign-in: subscription, team: 2 = I'll specify (editor), then accept the team shown
+    res = _cli(["init", str(d)], env, monkeypatch, input=f"make it\n{mine}\n1\n2\ny\n")
     assert res.exit_code == 0, res.output
     assert "This team will carry out the plan" in res.output and "coder" in res.output
     r = Store().list_runs(limit=1)[0]
