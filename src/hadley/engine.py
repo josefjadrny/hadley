@@ -330,7 +330,7 @@ class Engine:
                 "env": {"HADLEY_HOME": str(paths.home())},
             }
         environ = paths.mcp_environ()
-        auth_set, auth_unset, problem = apikey.auth_env(agent.auth, environ)
+        auth_set, auth_unset, problem = apikey.auth_env(apikey.resolve(agent.auth), environ)
         if problem:
             raise ValueError(problem)
         own_servers = {name: mcp_launch_config(name, project.mcp_servers[name], environ) for name in agent.mcp}
@@ -383,7 +383,7 @@ class Engine:
         run = self.store.get_run(run.id)
         project = parse_project(run.config)
         agent = project.agents.get(job.agent)
-        problem = apikey.auth_env(agent.auth)[2] if agent else None
+        problem = apikey.auth_env(apikey.resolve(agent.auth))[2] if agent else None
         if problem:
             # nothing is lost: the job waits until the user sets a key and resumes
             self.store.update_job(job.id, status="queued")
@@ -473,7 +473,9 @@ class Engine:
             return
 
         if out.kind == "limit" and project.limits.on_usage_limit == "pause":
-            on_api = project.agents[job.agent].auth == "api_key" if job.agent in project.agents else False
+            on_api = (
+                apikey.resolve(project.agents[job.agent].auth) == "api_key" if job.agent in project.agents else False
+            )
             # an API key has no usage window, only short rate limits (Claude Code already retried them)
             wait = API_RATE_LIMIT_WAIT if on_api else project.limits.limit_retry_minutes * 60
             until = (out.reset_at + self.limit_grace) if out.reset_at else now + wait

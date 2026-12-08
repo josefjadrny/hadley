@@ -360,15 +360,19 @@ def _ask_secret(text: str) -> str:
         raise typer.Abort() from None
 
 
-def _choose_auth() -> str:
-    """Ask how this project's agents sign in."""
+AUTH_NAMES = {"subscription": "Claude subscription", "api_key": "Anthropic API key"}
+
+
+def _choose_auth(current: str = apikey.DEFAULT_AUTH) -> str:
+    """Ask how agents sign in; Enter keeps `current`."""
     typer.echo()
-    typer.secho("How should the agents sign in to Claude?", bold=True)
+    typer.secho("How should your agents sign in to Claude? (your setting, for all your projects)", bold=True)
     typer.echo("  1  Claude subscription  your `claude` login; usage counts against your plan's limits")
     typer.echo("  2  Anthropic API key    paid per token; no 5-hour windows, better for heavy or unattended use")
+    default = "1" if current == "subscription" else "2"
     while True:
-        answer = _ask("Choose 1 or 2 [1]").lower()
-        if answer in ("", "1", "s", "subscription"):
+        answer = _ask(f"Choose 1 or 2 [{default}]").lower() or default
+        if answer in ("1", "s", "subscription"):
             return "subscription"
         if answer in ("2", "a", "api", "api_key", "api key"):
             return "api_key"
@@ -402,14 +406,52 @@ def _setup_api_key(replace: bool = False) -> bool:
 
 def _auth_problems(p) -> list[str]:
     environ = paths.mcp_environ()
-    modes = {a.auth for a in p.agents.values()}
-    return [problem for mode in sorted(m for m in modes if m) if (problem := apikey.auth_env(mode, environ)[2])]
+    modes = {apikey.resolve(a.auth) for a in p.agents.values()}
+    return [problem for mode in sorted(modes) if (problem := apikey.auth_env(mode, environ)[2])]
 
 
 def _auth_summary(p) -> str:
-    modes = sorted({a.auth or "environment" for a in p.agents.values()})
-    names = {"subscription": "Claude subscription", "api_key": "Anthropic API key", "environment": "not set"}
-    return " + ".join(names[m] for m in modes)
+    """Which sign-in the project's agents use, and why (the project file, or the user's setting)."""
+    modes = " + ".join(AUTH_NAMES[m] for m in sorted({apikey.resolve(a.auth) for a in p.agents.values()}))
+    if any(a.auth for a in p.agents.values()):
+        return f"{modes} (set in the project file)"
+    mode, source = apikey.user_auth()
+    return f"{modes} ({source}; change with `hadley auth`)" if mode else f"{modes} (default; change with `hadley auth`)"
+
+
+@app.command()
+def auth(
+    mode: str | None = typer.Argument(
+        None, help="subscription or api_key. Left out: show it (and ask, in a terminal)."
+    ),
+):
+    """Choose how your agents sign in to Claude, for all your projects."""
+    current, source = apikey.user_auth()
+    if mode is None:
+        typer.echo(
+            f"Your agents sign in with: {AUTH_NAMES[current or apikey.DEFAULT_AUTH]} "
+            f"({source or 'default, never chosen'})"
+        )
+        if not _interactive():
+            return
+        mode = _choose_auth(current or apikey.DEFAULT_AUTH)
+    if mode not in AUTH_CHOICES:
+        _err(f"unknown sign-in '{mode}' (choose from: {', '.join(AUTH_CHOICES)})")
+    apikey.set_user_auth(mode)
+    typer.secho(f"✓ your agents sign in with: {AUTH_NAMES[mode]}", fg=typer.colors.GREEN)
+    if os.environ.get(apikey.AUTH_VAR):
+        typer.secho(f"! ${apikey.AUTH_VAR} is set in your environment and wins over this setting.", fg="yellow")
+    if mode == "api_key":
+        if _interactive():
+            _setup_api_key()
+        elif not apikey.current_key()[0]:
+            typer.secho("! no API key is set yet: run `hadley api-key` in a terminal.", fg="yellow")
+    here = _here()
+    if here:
+        with contextlib.suppress(Exception):
+            p = load_project(here.parent.parent).project
+            if any(a.auth for a in p.agents.values()):
+                typer.echo(f"Note: {here} sets `auth:` itself, which wins over your setting for that project.")
 
 
 @app.command("api-key")
@@ -417,7 +459,7 @@ def api_key(
     remove: bool = typer.Option(False, "--remove", help="Delete the stored key."),
     show: bool = typer.Option(False, "--show", help="Only show which key is set (masked) and check it."),
 ):
-    """Set, check or remove the Anthropic API key used by projects with `auth: api_key`."""
+    """Set, check or remove the Anthropic API key used when agents sign in with `api_key`."""
     if remove:
         typer.echo("API key removed." if apikey.remove_key() else "No key was stored.")
         if os.environ.get(apikey.API_KEY_VAR):
@@ -457,8 +499,8 @@ def init(
     auth: str | None = typer.Option(
         None,
         "--auth",
-        help="How agents sign in: subscription (your Claude login) or api_key (paid per use). "
-        "Asked for if left out; without a terminal: subscription.",
+        help="Make this project always sign in one way (written into the project file): subscription "
+        "or api_key. Left out: each user's own setting (`hadley auth`).",
     ),
 ):
     """Create .hadley/hadley.yaml in a project folder and hand Mother the task."""
@@ -496,9 +538,16 @@ def init(
             typer.secho(f"no such file: {given}", fg=typer.colors.RED)
     if plan_file is not None and not goal:
         goal = PLAN_GOAL
-    if auth is None:
-        auth = _choose_auth() if ask else "subscription"
-    if auth == "api_key" and ask:
+    if ask and auth is None:
+        mine, source = apikey.user_auth()
+        if mine is None:
+            # asked once, then it is the user's setting for every project
+            mine = _choose_auth()
+            apikey.set_user_auth(mine)
+            typer.echo("Saved as your setting for all your projects; change it any time with `hadley auth`.")
+        else:
+            typer.echo(f"\nAgents sign in with: {AUTH_NAMES[mine]} ({source}; change with `hadley auth`)")
+    if ask and apikey.resolve(auth) == "api_key":
         _setup_api_key()
     # asked in a terminal: you see Mother's plan and approve it with Enter before work starts
     approval = True if ask and plan_file is None else None
@@ -828,7 +877,7 @@ def status(
         typer.echo(line)
     cost = sum(j.cost_usd for j in store.jobs_for_run(r.id))
     if cost:
-        on_api = all(a.get("auth") == "api_key" for a in r.config.get("agents", {}).values())
+        on_api = all(apikey.resolve(a.get("auth")) == "api_key" for a in r.config.get("agents", {}).values())
         typer.echo(f"\n{'cost (billed to your API key)' if on_api else 'API-equivalent cost'}: ${cost:.2f}")
 
 
@@ -1095,6 +1144,10 @@ def doctor():
     ok, msg = get_provider("claude-code").check()
     typer.secho(("✓ " if ok else "✗ ") + msg, fg=typer.colors.GREEN if ok else typer.colors.RED)
     typer.echo(f"✓ state directory: {paths.home()}")
+    mode, source = apikey.user_auth()
+    typer.echo(
+        f"· sign-in: {AUTH_NAMES[mode or apikey.DEFAULT_AUTH]} ({source or 'default'}; `hadley auth` changes it)"
+    )
     key, source = apikey.current_key()
     typer.echo(f"· API key: {apikey.mask(key)} from {source}" if key else "· API key: none (`hadley api-key` sets one)")
     typer.echo("✓ service is running" if daemon_running() else "· service is not running")

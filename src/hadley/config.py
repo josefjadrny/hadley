@@ -122,7 +122,7 @@ class Agent(_Strict):
     auth: Auth | None = Field(
         default=None,
         description="subscription (your Claude login) or api_key (ANTHROPIC_API_KEY, paid per use). "
-        "Unset: whatever the environment provides.",
+        "Unset: the user's own setting (`hadley auth`).",
     )
     model: str | None = Field(default=None, description="Model alias or full id, e.g. opus, sonnet.")
     effort: Effort | None = None
@@ -452,9 +452,10 @@ root: mother           # Mother: the agent that receives the task
 
 defaults:
   provider: claude-code
-  # How agents sign in. subscription: your Claude login. api_key: an Anthropic API
-  # key, paid per use (set it with `hadley api-key`; it is never stored in this file).
-  auth: subscription
+  # How agents sign in is your own setting (`hadley auth`), not this file's: whoever
+  # runs the project pays. Uncomment to make this project always use one way:
+  # subscription (your Claude login) or api_key (paid per use; the key is never stored here).
+  # auth: api_key
   # Unattended agents cannot answer permission prompts. bypassPermissions lets
   # them run any command as your user: run Hadley in a VM/container you trust.
   permission_mode: bypassPermissions
@@ -480,11 +481,12 @@ limits:
 def fill_template(
     text: str, *, goal: str | None = None, plan_approval: bool | None = None, auth: str | None = None
 ) -> str:
-    """Put the goal, the plan_approval choice and the sign-in mode into a project file made from a template."""
+    """Put the goal, the plan_approval choice and a sign-in override into a project file made from a
+    template. Without `auth`, the project uses each user's own setting."""
     if auth is not None:
         if auth not in AUTH_CHOICES:
             raise ValueError(f"auth must be one of: {', '.join(AUTH_CHOICES)}")
-        text = text.replace("  auth: subscription\n", f"  auth: {auth}\n", 1)
+        text = text.replace("  # auth: api_key\n", f"  auth: {auth}\n", 1)
     if goal and goal.strip():
         block = "\n".join(("  " + line) if line.strip() else "" for line in goal.strip().splitlines())
         marker = "goal: |\n  " + GOAL_PLACEHOLDER

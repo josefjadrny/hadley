@@ -1122,7 +1122,7 @@ def test_credit_exhausted_is_a_clear_error():
     assert o.kind == "error" and "console.anthropic.com" in o.error
 
 
-def test_init_writes_the_chosen_sign_in(env, monkeypatch):
+def test_init_auth_option_writes_a_project_override(env, monkeypatch):
     import yaml
 
     proj = env / "paid"
@@ -1133,8 +1133,9 @@ def test_init_writes_the_chosen_sign_in(env, monkeypatch):
     assert all(a.auth == "api_key" for a in parse_project(data).agents.values())
     assert "sk-" not in (proj / ".hadley" / "hadley.yaml").read_text()
 
-    res = _cli(["init", str(env / "free")], env, monkeypatch)  # no terminal: subscription
-    assert yaml.safe_load((env / "free" / ".hadley" / "hadley.yaml").read_text())["defaults"]["auth"] == "subscription"
+    res = _cli(["init", str(env / "free")], env, monkeypatch)  # no override: the user's setting applies
+    data = yaml.safe_load((env / "free" / ".hadley" / "hadley.yaml").read_text())
+    assert "auth" not in data["defaults"] and all(a.auth is None for a in parse_project(data).agents.values())
     res = _cli(["init", str(env / "bad"), "--auth", "free"], env, monkeypatch)
     assert res.exit_code == 1 and "unknown --auth" in res.output
 
@@ -1163,4 +1164,36 @@ def test_init_asks_how_to_sign_in_and_takes_a_key(env, monkeypatch):
     assert res.exit_code == 0, res.output
     assert "Try again" in res.output and "sk-ant-…good" in res.output
     assert apikey.stored_key() == "sk-ant-api03-very-good"
-    assert yaml.safe_load((d / ".hadley" / "hadley.yaml").read_text())["defaults"]["auth"] == "api_key"
+    # the choice is the user's, not the project's: the shared file stays without it
+    assert "auth" not in yaml.safe_load((d / ".hadley" / "hadley.yaml").read_text())["defaults"]
+    assert apikey.user_auth() == ("api_key", "your setting")
+
+    # asked once: the next project only says which sign-in it uses
+    res = _cli(["init", str(env / "two")], env, monkeypatch, input="\n\n")
+    assert res.exit_code == 0, res.output
+    assert "How should your agents sign in" not in res.output and "Anthropic API key (your setting" in res.output
+
+
+def test_sign_in_resolves_project_then_user_then_subscription(env, monkeypatch):
+    from hadley import apikey
+
+    monkeypatch.delenv("HADLEY_AUTH", raising=False)
+    assert apikey.user_auth() == (None, "") and apikey.resolve(None) == "subscription"
+    assert _cli(["auth", "api_key"], env, monkeypatch).exit_code == 0
+    assert apikey.resolve(None) == "api_key" and apikey.resolve("subscription") == "subscription"
+    monkeypatch.setenv("HADLEY_AUTH", "subscription")
+    assert apikey.user_auth() == ("subscription", "$HADLEY_AUTH")
+    res = _cli(["auth", "free"], env, monkeypatch)
+    assert res.exit_code == 1 and "unknown sign-in" in res.output
+
+
+async def test_user_setting_signs_agents_in_with_the_key(env, monkeypatch):
+    from hadley import apikey
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    apikey.save_key("sk-ant-stored-5678")
+    apikey.set_user_auth("api_key")
+    store, run = make_run(env, "DELEGATE coder write")  # the project file says nothing about auth
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert all(c["api_key"] == "sk-ant-stored-5678" for c in calls(env))

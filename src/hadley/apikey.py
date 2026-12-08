@@ -1,4 +1,7 @@
-"""The Anthropic API key for projects with `auth: api_key`.
+"""How agents sign in, and the Anthropic API key used with `api_key`.
+
+The sign-in mode is the user's own setting (`hadley auth`), since whoever runs a project pays for
+it; a project file may override it with `auth:`.
 
 The key lives in Hadley's env file (readable by you alone), never in a project
 file, so a shared .hadley/ folder never carries it. A key set in the real
@@ -18,6 +21,9 @@ from . import paths
 API_KEY_VAR = "ANTHROPIC_API_KEY"
 # What else could sign Claude Code in other than the user's subscription login.
 SUBSCRIPTION_HIDES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+AUTH_VAR = "HADLEY_AUTH"  # overrides the stored setting (handy in scripts and CI)
+AUTH_MODES = ("subscription", "api_key")
+DEFAULT_AUTH = "subscription"  # nothing is billed per token unless the user chose so
 _CHECK_URL = "https://api.anthropic.com/v1/models?limit=1"
 
 
@@ -125,3 +131,44 @@ def auth_env(auth: str | None, environ: dict[str, str] | None = None) -> tuple[d
         # an auth token would win over the key in Claude Code; hide it so the key is really used
         return {API_KEY_VAR: key}, ["ANTHROPIC_AUTH_TOKEN"], None
     return {}, [], None
+
+
+def _settings_file():
+    return paths.home() / "settings.json"
+
+
+def _settings() -> dict:
+    f = _settings_file()
+    try:
+        data = json.loads(f.read_text()) if f.is_file() else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def user_auth() -> tuple[str | None, str]:
+    """The user's own sign-in mode and where it comes from, or (None, "") when they never chose."""
+    env = os.environ.get(AUTH_VAR, "").strip()
+    if env in AUTH_MODES:
+        return env, f"${AUTH_VAR}"
+    stored = _settings().get("auth")
+    if stored in AUTH_MODES:
+        return stored, "your setting"
+    return None, ""
+
+
+def set_user_auth(mode: str) -> None:
+    if mode not in AUTH_MODES:
+        raise ValueError(f"auth must be one of: {', '.join(AUTH_MODES)}")
+    data = _settings()
+    data["auth"] = mode
+    f = _settings_file()
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, f)
+
+
+def resolve(project_auth: str | None) -> str:
+    """The sign-in mode an agent really uses: the project file's override, else the user's setting,
+    else subscription."""
+    return project_auth or user_auth()[0] or DEFAULT_AUTH

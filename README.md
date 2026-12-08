@@ -123,17 +123,24 @@ uv tool install --editable .      # follows the checkout: `git pull` is all you 
 
 ### Subscription or API key
 
-`hadley init` asks how the agents of a new project sign in, and writes the answer as
-`auth:` under `defaults:` (an agent can override it):
+How your agents sign in is **your own setting**, not the project's: whoever runs a project pays
+for it, so a shared `.hadley/` folder never decides that for a teammate. Your first `hadley init`
+asks once and remembers the answer for all your projects. Change it any time with `hadley auth`
+(or `hadley auth api_key` / `hadley auth subscription`); `HADLEY_AUTH` in the environment wins
+over it, which is handy in scripts and CI. Never chosen: subscription.
 
-| `auth:` | Who pays | Limits | Notes |
+| Sign-in | Who pays | Limits | Notes |
 | --- | --- | --- | --- |
 | `subscription` | your Claude plan | the plan's usage windows; Hadley pauses until they reopen | any `ANTHROPIC_API_KEY` in your shell is hidden from the agents |
 | `api_key` | your Anthropic API account, per token | short rate limits; Hadley retries after 2 minutes | set the key with `hadley api-key`; the cost shown is what you pay. Claude Code turns off claude.ai connectors while a key is in use |
 
-Switching a project between the two keeps every agent's conversation (sessions are stored
+A project that should always run one way (say, unattended on a key) can override your setting
+with `auth:` under `defaults:` in its project file, or on a single agent; `hadley init --auth
+api_key` writes it for you. `hadley validate` shows which sign-in a project uses and why.
+
+Switching between the two keeps every agent's conversation (sessions are stored
 on your disk, not in the account). The first turn after a switch is usually slower and dearer, because
-the prompt cache is not shared between a subscription and an API key. If a run on `api_key`
+the prompt cache is not shared between a subscription and an API key. If a run on an API key
 finds no key, it pauses; `hadley api-key` and then `hadley resume` continue it.
 
 ## Quick start
@@ -261,7 +268,8 @@ can always pass a run number explicitly.
 | `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), job tree, plan and log. Enter on an agent filters the log |
 | `hadley service install\|uninstall\|status` | Manage the background service |
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
-| `hadley api-key [--show\|--remove]` | Set, check or remove the API key for projects with `auth: api_key` |
+| `hadley auth [subscription\|api_key]` | Show or choose how your agents sign in, for all your projects |
+| `hadley api-key [--show\|--remove]` | Set, check or remove the API key used when agents sign in with an API key |
 | `hadley doctor` | Check the setup |
 | `hadley version` | Print the version |
 
@@ -430,9 +438,9 @@ Notes:
 Hadley is a local tool. You run it on your own machine, with your own account.
 
 - **Your login stays with Claude Code.** Hadley runs the unmodified `claude` binary, which signs
-  in through Anthropic's own flow. With `auth: subscription`, Hadley never sees your login, and
+  in through Anthropic's own flow. With the subscription sign-in, Hadley never sees your login, and
   hides any `ANTHROPIC_API_KEY` from the agents so nothing is billed by accident.
-- **An API key, if you choose one, stays on your machine.** With `auth: api_key`, Hadley keeps the
+- **An API key, if you choose one, stays on your machine.** With the API key sign-in, Hadley keeps the
   key in its env file (permissions 0600), never in the project file, and hands it only to the
   `claude` processes it starts. `hadley api-key` checks it once against Anthropic's model list.
   There is no hosted version.
