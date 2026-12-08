@@ -1197,3 +1197,208 @@ async def test_user_setting_signs_agents_in_with_the_key(env, monkeypatch):
     await drive(store, run.id)
     assert store.get_run(run.id).status == "done"
     assert all(c["api_key"] == "sk-ant-stored-5678" for c in calls(env))
+
+
+def _openai(tmp_path, reply=None, **kw):
+    from hadley.openai_mcp import OpenAITools
+
+    sent = []
+
+    def request(method, path, body, files):
+        sent.append((method, path, body, files))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    return OpenAITools(root=tmp_path, request=request, **kw), sent
+
+
+def test_openai_ask_sends_model_images_and_follow_up(tmp_path):
+    (tmp_path / "shot.png").write_bytes(b"PNG")
+    reply = {
+        "id": "resp_1",
+        "model": "gpt-x",
+        "output": [
+            {"type": "reasoning"},
+            {"type": "message", "content": [{"type": "output_text", "text": "Looks fine."}]},
+        ],
+    }
+    tools, sent = _openai(tmp_path, reply)
+    out = tools.ask(
+        "Review this",
+        model="gpt-x",
+        instructions="Be brief",
+        images=["shot.png"],
+        effort="low",
+        previous_response_id="resp_0",
+    )
+    assert out.startswith("Looks fine.") and "resp_1" in out
+    method, path, body, _ = sent[0]
+    assert (method, path) == ("POST", "/responses")
+    assert body["model"] == "gpt-x" and body["instructions"] == "Be brief"
+    assert body["reasoning"] == {"effort": "low"} and body["previous_response_id"] == "resp_0"
+    image = body["input"][0]["content"][1]
+    assert image["type"] == "input_image" and image["image_url"].startswith("data:image/png;base64,")
+
+
+def test_openai_model_must_be_given(tmp_path):
+    tools, sent = _openai(tmp_path, {})
+    assert "no model given" in tools.ask("hi") and "--model" in tools.ask("hi")
+    assert "--image-model" in tools.generate_image("a fox", "fox.png")
+    assert not sent
+    preset, sent = _openai(
+        tmp_path, {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}, model="m-set"
+    )
+    assert preset.ask("hi").startswith("ok") and sent[0][2]["model"] == "m-set"
+
+
+def test_openai_allow_list_and_missing_key(tmp_path):
+    from hadley.openai_mcp import OpenAITools
+
+    tools, sent = _openai(tmp_path, {}, allowed=["a", "b"])
+    assert "not allowed" in tools.ask("hi", model="c")
+    assert tools.list_models() == "Models you may use: a, b"
+    assert not sent
+    no_key = OpenAITools(root=tmp_path, request=None)
+    assert "OPENAI_API_KEY" in no_key.ask("hi", model="a")
+    assert "OPENAI_API_KEY" in no_key.list_models()
+
+
+def test_openai_generate_image_saves_inside_workdir(tmp_path):
+    import base64
+
+    reply = {"data": [{"b64_json": base64.b64encode(b"IMG").decode(), "revised_prompt": "a red fox"}]}
+    tools, sent = _openai(tmp_path, reply, image_model="img-1")
+    out = tools.generate_image("a fox", "assets/fox.webp", size="1024x1024")
+    assert (tmp_path / "assets" / "fox.webp").read_bytes() == b"IMG"
+    assert out.startswith("Saved assets/fox.webp") and "a red fox" in out
+    method, path, body, files = sent[0]
+    assert (method, path, files) == ("POST", "/images/generations", None)
+    assert body["model"] == "img-1" and body["output_format"] == "webp" and body["size"] == "1024x1024"
+
+
+def test_openai_refuses_paths_outside_workdir_and_reports_errors(tmp_path):
+    tools, sent = _openai(tmp_path, RuntimeError("OpenAI returned 400: bad size"))
+    assert "outside the working folder" in tools.generate_image("x", "../a.png", model="m")
+    assert "outside the working folder" in tools.generate_image("x", "/etc/a.png", model="m")
+    assert "outside the working folder" in tools.ask("x", model="m", images=["/etc/passwd"])
+    assert "does not exist" in tools.ask("x", model="m", images=["nope.png"])
+    assert ".png" in tools.generate_image("x", "a.gif", model="m")
+    assert not sent
+    assert tools.generate_image("x", "a.png", model="m") == "ERROR: OpenAI returned 400: bad size"
+    assert not (tmp_path / "a.png").exists()
+    assert tools.ask("x", model="m") == "ERROR: OpenAI returned 400: bad size"
+
+
+def test_openai_mcp_in_project_checks_env():
+    from hadley.config import mcp_launch_config
+
+    p = parse_project(
+        {
+            "name": "x",
+            "mcp_servers": {
+                "openai": {"command": "hadley", "args": ["openai-mcp"], "env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}"}}
+            },
+            "agents": {
+                "mother": {"purpose": "p", "can_call": ["designer"]},
+                "designer": {"purpose": "d", "mcp": ["openai"]},
+            },
+        }
+    )
+    cfg = mcp_launch_config("openai", p.mcp_servers["openai"], {"OPENAI_API_KEY": "sk-o"})
+    assert cfg["args"] == ["-m", "hadley", "openai-mcp"] and cfg["env"] == {"OPENAI_API_KEY": "sk-o"}
+
+
+def test_openai_references_use_the_edits_endpoint(tmp_path):
+    import base64
+
+    (tmp_path / "logo.png").write_bytes(b"LOGO")
+    reply = {"data": [{"b64_json": base64.b64encode(b"NEW").decode()}]}
+    tools, sent = _openai(tmp_path, reply, image_model="img-1")
+    out = tools.generate_image("make it blue", "logo-blue.png", references=["logo.png"])
+    assert out.startswith("Saved logo-blue.png") and (tmp_path / "logo-blue.png").read_bytes() == b"NEW"
+    method, path, body, files = sent[0]
+    assert (method, path) == ("POST", "/images/edits") and body["prompt"] == "make it blue"
+    assert files == [("image[]", "logo.png", b"LOGO", "image/png")]
+    assert "outside the working folder" in tools.generate_image("x", "a.png", references=["../x.png"])
+    assert "does not exist" in tools.generate_image("x", "a.png", references=["missing.png"])
+
+
+def test_openai_multipart_body():
+    from hadley.openai_mcp import _multipart
+
+    data, ctype = _multipart({"prompt": "hi", "n": 1}, [("image[]", "a.png", b"\x89PNG", "image/png")])
+    boundary = ctype.split("boundary=")[1]
+    assert ctype.startswith("multipart/form-data; ")
+    assert b'name="prompt"\r\n\r\nhi\r\n' in data and b'name="n"\r\n\r\n1\r\n' in data
+    assert b'filename="a.png"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n' in data
+    assert data.endswith(f"--{boundary}--\r\n".encode())
+
+
+def test_openai_usage_is_recorded_for_the_job(env, tmp_path, monkeypatch):
+    import base64
+
+    from hadley.openai_mcp import hadley_usage_sink
+
+    store, run = make_run(env, "x")
+    job = store.jobs_for_run(run.id)[0]
+    monkeypatch.setenv("HADLEY_RUN_ID", str(run.id))
+    monkeypatch.setenv("HADLEY_JOB_ID", str(job.id))
+    reply = {
+        "model": "gpt-x",
+        "usage": {"input_tokens": 1200, "output_tokens": 300},
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+        "data": [{"b64_json": base64.b64encode(b"I").decode()}],
+    }
+    tools, _ = _openai(tmp_path, reply, on_usage=hadley_usage_sink())
+    tools.ask("a", model="gpt-x")
+    tools.ask("b", model="gpt-x")
+    tools.generate_image("c", "c.png", model="img-1")
+    totals = {u.model: u for u in store.vendor_usage_for_run(run.id)}
+    assert (totals["gpt-x"].calls, totals["gpt-x"].input_tokens, totals["gpt-x"].output_tokens) == (2, 2400, 600)
+    assert (totals["img-1"].calls, totals["img-1"].images) == (1, 1)
+    assert any(e.kind == "openai" and "1,200 in / 300 out" in e.text for e in store.events(run.id))
+    out = CliRunner().invoke(app, ["status", str(run.id)]).output
+    assert "openai gpt-x: 2 calls, 2,400 in / 600 out tokens" in out and "openai img-1: 1 call" in out
+    monkeypatch.delenv("HADLEY_JOB_ID")
+    assert hadley_usage_sink() is None  # outside a Hadley job nothing is recorded
+
+
+def test_hadley_command_runs_with_this_python():
+    from hadley.config import McpServer, mcp_launch_config
+
+    cfg = mcp_launch_config("o", McpServer(command="hadley", args=["openai-mcp", "--model=m"]), {})
+    assert cfg["command"] == sys.executable and cfg["args"] == ["-m", "hadley", "openai-mcp", "--model=m"]
+
+
+async def test_openai_key_reaches_only_its_server(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    d = project_dict()
+    d["mcp_servers"] = {
+        "openai": {"command": "hadley", "args": ["openai-mcp"], "env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}"}}
+    }
+    d["agents"]["coder"]["mcp"] = ["openai"]
+    store, run = make_run(env, "DELEGATE coder write", mcp_servers=d["mcp_servers"], agents=d["agents"])
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    assert all(c["openai_key"] is None for c in calls(env))  # no agent sees the key
+    coder = next(c for c in calls(env) if "openai" in c["mcp"])
+    srv = coder["mcp_configs"]["openai"]
+    assert srv["command"] == sys.executable and srv["env"]["OPENAI_API_KEY"] == "sk-openai-secret"
+    assert srv["env"]["HADLEY_RUN_ID"] == str(run.id) and srv["env"]["HADLEY_JOB_ID"]
+
+
+def test_validate_checks_hadley_servers(tmp_path, monkeypatch):
+    from hadley.cli import _hadley_server_problems
+
+    def project(args, env=None):
+        d = project_dict()
+        d["mcp_servers"] = {"openai": {"command": "hadley", "args": args, "env": env or {}}}
+        d["agents"]["coder"]["mcp"] = ["openai"]
+        return parse_project(d)
+
+    key = {"OPENAI_API_KEY": "${OPENAI_API_KEY}"}
+    assert _hadley_server_problems(project(["openai-mcp", "--model=m", "--allow=a,b"], key)) == []
+    assert "No such option" in _hadley_server_problems(project(["openai-mcp", "--modle=m"], key))[0]
+    assert "not a server" in _hadley_server_problems(project(["run"], key))[0]
+    assert "OPENAI_API_KEY" in _hadley_server_problems(project(["openai-mcp"]))[0]

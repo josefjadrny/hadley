@@ -7,6 +7,7 @@ skill folders it references) to someone else and they get the exact same tree.
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
@@ -71,6 +72,7 @@ class McpServer(_Strict):
 
 
 RESERVED_MCP_NAMES = {"hadley"}
+HADLEY_COMMAND = "hadley"  # `command: hadley` in mcp_servers runs Hadley's own servers (openai-mcp)
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -92,10 +94,13 @@ def mcp_launch_config(name: str, server: McpServer, environ: Mapping[str, str]) 
         return _VAR_RE.sub(sub, value)
 
     if server.type == "stdio":
+        command, args = fill(server.command or ""), [fill(a) for a in server.args]
+        if command == HADLEY_COMMAND:  # Hadley's own servers: run with this Python, PATH or not
+            command, args = sys.executable, ["-m", "hadley", *args]
         out = {
             "type": "stdio",
-            "command": fill(server.command or ""),
-            "args": [fill(a) for a in server.args],
+            "command": command,
+            "args": args,
             "env": {k: fill(v) for k, v in server.env.items()},
         }
     else:

@@ -21,6 +21,9 @@ from . import paths
 API_KEY_VAR = "ANTHROPIC_API_KEY"
 # What else could sign Claude Code in other than the user's subscription login.
 SUBSCRIPTION_HIDES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# Keys agents never see, whatever their sign-in. An MCP server that needs one gets it through its
+# own `env:` in the project file, so only that server holds it.
+HIDDEN_FROM_AGENTS = ("OPENAI_API_KEY",)
 AUTH_VAR = "HADLEY_AUTH"  # overrides the stored setting (handy in scripts and CI)
 AUTH_MODES = ("subscription", "api_key")
 DEFAULT_AUTH = "subscription"  # nothing is billed per token unless the user chose so

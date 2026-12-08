@@ -114,6 +114,7 @@ def main():
             "timeouts": [os.environ.get("MCP_TOOL_TIMEOUT"), os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")],
             "api_key": os.environ.get("ANTHROPIC_API_KEY"),
             "auth_token": os.environ.get("ANTHROPIC_AUTH_TOKEN"),
+            "openai_key": os.environ.get("OPENAI_API_KEY"),
         }
         fh.write(json.dumps(record) + "\n")
 

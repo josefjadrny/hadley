@@ -83,6 +83,20 @@ CREATE TABLE IF NOT EXISTS job_usage (
     context_window  INTEGER,
     updated_at      REAL NOT NULL
 );
+-- Calls agents made to other vendors through Hadley's own MCP servers (openai-mcp).
+CREATE TABLE IF NOT EXISTS vendor_usage (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id         INTEGER NOT NULL,
+    job_id         INTEGER,
+    ts             REAL NOT NULL,
+    vendor         TEXT NOT NULL,
+    model          TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    images         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS vendor_usage_run ON vendor_usage(run_id);
 """
 
 
@@ -153,6 +167,16 @@ class Usage:
     context_tokens: int | None
     context_window: int | None
     updated_at: float
+
+
+@dataclass
+class VendorUsage:
+    vendor: str
+    model: str
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    images: int
 
 
 class Store:
@@ -303,6 +327,35 @@ class Store:
             "ORDER BY updated_at"
         )
         return {r[0]: r[1] for r in rows}
+
+    # ---- other vendors (openai-mcp) ----------------------------------------
+
+    def add_vendor_usage(
+        self,
+        run_id: int,
+        job_id: int | None,
+        *,
+        vendor: str,
+        model: str,
+        kind: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        images: int = 0,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO vendor_usage(run_id, job_id, ts, vendor, model, kind, input_tokens, output_tokens, images) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (run_id, job_id, time.time(), vendor, model, kind, input_tokens, output_tokens, images),
+        )
+
+    def vendor_usage_for_run(self, run_id: int) -> list[VendorUsage]:
+        """Totals per vendor and model, most used first."""
+        rows = self._conn.execute(
+            "SELECT vendor, model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(images) FROM vendor_usage "
+            "WHERE run_id=? GROUP BY vendor, model ORDER BY COUNT(*) DESC, model",
+            (run_id,),
+        )
+        return [VendorUsage(*r) for r in rows]
 
     # ---- events ----------------------------------------------------------
 

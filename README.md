@@ -270,6 +270,7 @@ can always pass a run number explicitly.
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley auth [subscription\|api_key]` | Show or choose how your agents sign in, for all your projects |
 | `hadley api-key [--show\|--remove]` | Set, check or remove the API key used when agents sign in with an API key |
+| `hadley openai-mcp` | OpenAI as a tool for an agent: ask models, make images (see [OpenAI as a tool](#openai-as-a-tool)) |
 | `hadley doctor` | Check the setup |
 | `hadley version` | Print the version |
 
@@ -378,6 +379,48 @@ Notes:
   unless you start from a plan (`--plan`, `--from-plan`); the goal is then "Carry out the plan."
 
 </details>
+
+### OpenAI as a tool
+
+Agents can use OpenAI models while every agent keeps running on your Claude subscription.
+Give one agent Hadley's OpenAI server and it can call OpenAI as a tool. OpenAI bills your key
+only for those calls.
+
+1. Add `OPENAI_API_KEY=sk-...` to Hadley's `env` file, `$HADLEY_HOME/env` (`hadley doctor`
+   shows the folder).
+2. Add the server and give it to an agent in `.hadley/hadley.yaml`:
+
+   ```yaml
+   mcp_servers:
+     openai:
+       command: hadley
+       args: [openai-mcp, --model=gpt-5, --image-model=gpt-image-1]
+       env: {OPENAI_API_KEY: "${OPENAI_API_KEY}"}
+
+   agents:
+     designer:
+       purpose: Create the images the project needs and save them in assets/.
+       mcp: [openai]          # only this agent can use OpenAI
+   ```
+
+3. Run `hadley validate`. It checks the server's options and the key.
+
+The agent gets three tools:
+
+| Tool | What it does |
+|---|---|
+| `ask` | Ask any OpenAI model anything. It can attach images from the workdir and follow up on an earlier answer. |
+| `generate_image` | Make an image and save it in the workdir. With `references`, it edits or builds on existing images (keep a logo, match a style). |
+| `list_models` | The model ids your key can use. |
+
+- **There is no default model.** Set `--model` (for `ask`) and `--image-model`, or the agent
+  names `model` in each call. `--allow=a,b` limits which models it may use. The ids above are
+  examples; `list_models` shows the real ones.
+- **The key goes only to this server.** Agents never see `OPENAI_API_KEY`, even if you export
+  it.
+- **Usage is tracked.** Each call shows in the log, and `hadley status RUN` sums the tokens and
+  images per model. There is no spending cap.
+- Files are read and saved only inside the workdir.
 
 ---
 

@@ -334,6 +334,10 @@ class Engine:
         if problem:
             raise ValueError(problem)
         own_servers = {name: mcp_launch_config(name, project.mcp_servers[name], environ) for name in agent.mcp}
+        for cfg in own_servers.values():
+            if cfg.get("command") == sys.executable and cfg.get("args", [])[:2] == ["-m", "hadley"]:
+                # Hadley's own servers (openai-mcp) record their usage against this job
+                cfg["env"] = {**self._job_env(run, job), "HADLEY_HOME": str(paths.home()), **cfg["env"]}
         return AgentSpec(
             name=job.agent,
             agent=agent,
@@ -346,8 +350,8 @@ class Engine:
             mcp_servers=own_servers,
             inherit_mcp=agent.inherit_mcp,
             protected_dirs=[hadley_dir],
-            env={"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id), **auth_set},
-            unset_env=auth_unset,
+            env={**self._job_env(run, job), **auth_set},
+            unset_env=[*auth_unset, *apikey.HIDDEN_FROM_AGENTS],
         )
 
     def _notes_for_mother(self, run: Run) -> list[str]:
@@ -515,6 +519,10 @@ class Engine:
             job.id, status="failed", error=out.error, cost_usd=cost, finished_at=now, session_id=sid or job.session_id
         )
         self._log(run, job, "error", f"{project.alias(job.agent)} failed: {out.error}")
+
+    @staticmethod
+    def _job_env(run: Run, job: Job) -> dict[str, str]:
+        return {"HADLEY_RUN_ID": str(run.id), "HADLEY_JOB_ID": str(job.id)}
 
     def _record_usage(self, job: Job, text: str) -> None:
         """Store a provider's `usage` report ({"model", "tokens", "window"}); it is not a log line."""

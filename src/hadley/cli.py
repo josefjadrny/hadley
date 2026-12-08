@@ -18,6 +18,7 @@ from .config import (
     AUTH_CHOICES,
     BASE_TEMPLATE,
     GOAL_PLACEHOLDER,
+    HADLEY_COMMAND,
     HADLEY_DIR,
     TEMPLATES,
     MissingEnv,
@@ -700,6 +701,34 @@ def _mcp_env_problems(p) -> list[str]:
     return problems
 
 
+SERVABLE = ("openai-mcp",)  # Hadley commands a project may run as an MCP server
+
+
+def _hadley_server_problems(p) -> list[str]:
+    """Check `command: hadley` MCP servers: a known command, valid options, the key passed in."""
+    commands = typer.main.get_command(app).commands
+    problems = []
+    for name in sorted({m for a in p.agents.values() for m in a.mcp}):
+        server = p.mcp_servers[name]
+        if server.type != "stdio" or server.command != HADLEY_COMMAND:
+            continue
+        sub = server.args[0] if server.args else ""
+        if sub not in SERVABLE:
+            problems.append(f"MCP server '{name}': `hadley {sub}` is not a server (use one of: {', '.join(SERVABLE)})")
+            continue
+        try:
+            commands[sub].make_context(sub, list(server.args[1:]))
+        except Exception as e:  # a usage error from the bundled click
+            message = e.format_message() if hasattr(e, "format_message") else str(e)
+            problems.append(f"MCP server '{name}': {message}")
+        if sub == "openai-mcp" and "OPENAI_API_KEY" not in server.env:
+            problems.append(
+                f"MCP server '{name}' needs `env: {{OPENAI_API_KEY: \"${{OPENAI_API_KEY}}\"}}`: "
+                "agents never see the key themselves"
+            )
+    return problems
+
+
 @app.command()
 def validate(path: Path | None = typer.Argument(None, help="Project folder (default: this folder or a parent).")):
     """Check the project file and show its agent tree."""
@@ -720,7 +749,7 @@ def validate(path: Path | None = typer.Argument(None, help="Project folder (defa
     typer.echo(f"sign-in: {_auth_summary(p)}")
     for problem in _mcp_env_problems(p):
         typer.secho(f"✗ {problem} (set it, or add it to {paths.env_file()})", fg=typer.colors.RED)
-    for problem in _auth_problems(p):
+    for problem in _hadley_server_problems(p) + _auth_problems(p):
         typer.secho(f"✗ {problem}", fg=typer.colors.RED)
     providers = {a.provider for a in p.agents.values()}
     for name in sorted(providers):
@@ -771,6 +800,8 @@ def run(
     problems = _mcp_env_problems(p)
     if problems:
         _err("; ".join(problems) + f". Set them, or add them to {paths.env_file()}.")
+    for problem in _hadley_server_problems(p):
+        _err(problem)
     for problem in _auth_problems(p):
         if _interactive() and "api-key" in problem:
             typer.secho(f"! {problem}", fg=typer.colors.YELLOW)
@@ -879,6 +910,16 @@ def status(
     if cost:
         on_api = all(apikey.resolve(a.get("auth")) == "api_key" for a in r.config.get("agents", {}).values())
         typer.echo(f"\n{'cost (billed to your API key)' if on_api else 'API-equivalent cost'}: ${cost:.2f}")
+    vendor = store.vendor_usage_for_run(r.id)
+    if vendor:
+        typer.echo("\nbilled to other vendors:")
+        for u in vendor:
+            parts = [f"{u.calls} call{'s' if u.calls != 1 else ''}"]
+            if u.input_tokens or u.output_tokens:
+                parts.append(f"{u.input_tokens:,} in / {u.output_tokens:,} out tokens")
+            if u.images:
+                parts.append(f"{u.images} image{'s' if u.images != 1 else ''}")
+            typer.echo(f"  {u.vendor} {u.model}: {', '.join(parts)}")
 
 
 def job_tree_lines(jobs: list[Job], label=lambda name: name) -> list[str]:
@@ -1166,3 +1207,21 @@ def mcp_serve(job: int = typer.Option(..., help="Job id of the calling agent."))
     from .mcp_server import serve
 
     serve(job)
+
+
+@app.command("openai-mcp")
+def openai_mcp(
+    model: str | None = typer.Option(
+        None, help="Model `ask` uses when a call names none. No default: then every call must."
+    ),
+    image_model: str | None = typer.Option(
+        None, help="Model `generate_image` uses when a call names none. No default: then every call must."
+    ),
+    allow: list[str] = typer.Option(
+        [], help="Only these models may be used (repeat, or comma-separated). Default: any model."
+    ),
+):
+    """Serve OpenAI to an agent over stdio: ask any model, generate images (use it in `mcp_servers`)."""
+    from .openai_mcp import serve
+
+    serve(model, image_model, allow)
