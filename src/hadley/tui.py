@@ -226,7 +226,7 @@ class HadleyApp(App):
         runs.add_columns("", "run", "status", "project", "started", "jobs", "cost")
         agents = self.query_one("#agents", DataTable)
         agents.add_columns("", "agent", "role", "model", "effort", "status", "context", "cost", "time", "now")
-        self.query_one("#tree", Tree).border_title = "Jobs"
+        self.query_one("#tree", Tree).border_title = "Jobs · enter or click filters the log"
         self.query_one("#plan", VerticalScroll).border_title = "Plan"
         self.query_one("#log", RichLog).border_title = "Log"
         self.refresh_all()
@@ -429,6 +429,8 @@ class HadleyApp(App):
         tree = self.query_one("#tree", Tree)
         tree.clear()
         tree.show_root = False
+        tree.auto_expand = False  # a click selects the job (filters the log); the arrow folds
+        has_kids = {j.parent_id for j in jobs}
         nodes = {}
         for j in jobs:
             label = Text.assemble(
@@ -439,7 +441,10 @@ class HadleyApp(App):
                 ("  " + one_line(j.task, 60), "dim"),
             )
             parent = nodes.get(j.parent_id, tree.root)
-            nodes[j.id] = parent.add(label, expand=True)
+            if j.id in has_kids:
+                nodes[j.id] = parent.add(label, data=j.agent, expand=True)
+            else:
+                nodes[j.id] = parent.add_leaf(label, data=j.agent)  # nothing to fold: no arrow
         tree.root.expand_all()
 
     def _render_plan(self, run: Run, plan: str | None) -> None:
@@ -490,10 +495,17 @@ class HadleyApp(App):
             self.select_run(int(event.row_key.value))
             self.refresh_all()
         elif event.data_table.id == "agents":
-            agent = str(event.row_key.value)
-            self._log_agent = None if self._log_agent == agent else agent
-            self._reload_log()
-            self.refresh_run()
+            self.toggle_log_agent(str(event.row_key.value))
+
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        if event.node.data:
+            self.toggle_log_agent(str(event.node.data))
+
+    def toggle_log_agent(self, agent: str) -> None:
+        """Show only this agent's log lines; selecting it again shows everyone's."""
+        self._log_agent = None if self._log_agent == agent else agent
+        self._reload_log()
+        self.refresh_run()
 
     def action_toggle_runs(self) -> None:
         self.query_one("#runs", DataTable).toggle_class("hidden")

@@ -335,6 +335,29 @@ async def test_tui_shows_the_team(env):
         assert app.query_one("#runs").has_class("hidden")
 
 
+async def test_tui_job_tree_click_filters_the_log(env):
+    from textual.widgets import Tree
+
+    from hadley.tui import HadleyApp
+
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    app = HadleyApp(run.id)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        tree = app.query_one("#tree", Tree)
+        (mother,) = tree.root.children
+        (coder,) = mother.children
+        assert mother.allow_expand and not coder.allow_expand  # only a job with sub-jobs folds
+        tree.select_node(coder)
+        await pilot.pause()
+        assert app._log_agent == "coder" and "only" in app.query_one("#log").border_title
+        assert mother.is_expanded  # selecting does not fold anything
+        tree.select_node(coder)
+        await pilot.pause()
+        assert app._log_agent is None
+
+
 async def test_tui_shows_openai_usage(env):
     from hadley.tui import HadleyApp, vendor_line
 
