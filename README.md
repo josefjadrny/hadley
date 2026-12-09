@@ -26,6 +26,7 @@
 ▌ ORDERS ........... one prompt. Type the task, press Enter. Mother does the rest.
 ▌ MOTHER ........... online. Holds the plan, gives the orders.
 ▌ CREW ............. Ash · Bishop · Call · David · Walter · Andy · Rook
+▌ COMMS ............ `hadley tell`. Mother hears you within seconds, mid-mission.
 ▌ USAGE LIMIT ...... crew hibernates, wakes when the window reopens.
 ▌ REBOOT ........... state restored from the log. Mission continues.
 ▌ AIRLOCK .......... each agent gets only its own tools and skills.
@@ -88,6 +89,7 @@ run 3 (crm): done
 | A reboot or a closed terminal loses the session. | All state is saved. The background service picks the run back up after a restart. |
 | Some jobs have a better tool than Claude (pictures, voice, transcripts), and switching a whole team to another vendor for that is a pain. | Need pretty images, a voice-over or a transcript? No problemo. Mother checks what OpenAI offers right now, and one agent gets [OpenAI as a tool](#openai-as-a-tool) while the rest of the crew stays on your Claude subscription. |
 | Agents either have no tools, or all of your tools, including your mail. | Each agent gets only the MCP servers it needs: a browser for the tester, nothing extra for the coder. |
+| A long run is a black box: once it starts, you can only watch or stop it. | `hadley tell "…"` sends Mother a message while the crew works. She hears it within seconds, even while she waits on another agent, and nobody has to stop. |
 | You can't tell what the agents are doing or what's left. | Mother keeps a plan (a checklist) that you can read any time and approve before work starts. When she's unsure, she asks you instead of guessing. |
 | Your multi-agent setup is a pile of scripts nobody else can reproduce. | The team lives in one `.hadley/` folder. Commit it, share it, and others get the same setup. |
 
@@ -196,6 +198,9 @@ default, so pressing Enter all the way through is fine.
 
 - **Mother is unsure?** She asks you right there in the terminal, then continues. (For background
   runs: `hadley status` shows her question and `hadley answer "…"` replies.)
+- **Changed your mind, or spotted something?** `hadley tell "…"` reaches Mother within seconds
+  while the run goes on (`--to <agent>` writes to another agent). `hadley logs` shows when it
+  arrived.
 
 Your answers are saved in `.hadley/hadley.yaml`, so the next run is just `hadley run`. Prefer to
 write the file yourself? Press Enter at the first question, then edit `goal:` and use
