@@ -5,7 +5,8 @@ Layout, top to bottom: a compact strip of runs (hide it with `t`), the selected
 run's summary with plan progress, the team (one row per agent: who, role, model,
 effort, status, context use, cost, time and what it is doing right now), the job
 tree beside the plan, and the log. Select an agent to show only its lines in the
-log; select it again (or press `c`) to show everyone.
+log; select it again (or press `c`) to show everyone. Select a job in the tree to
+see its whole task and its report where the plan is (and only its agent's log lines).
 """
 
 from __future__ import annotations
@@ -191,7 +192,7 @@ class HadleyApp(App):
         ("r", "resume", "Resume"),
         ("a", "approve", "Approve plan"),
         ("t", "toggle_runs", "Runs"),
-        ("c", "clear_filter", "All agents"),
+        ("c", "clear_filter", "All agents · plan"),
         ("q", "quit", "Quit"),
     ]
 
@@ -206,6 +207,8 @@ class HadleyApp(App):
         self._job_agent: dict[int, str] = {}  # job id -> agent id
         self._projects: dict[int, Project] = {}
         self._log_agent: str | None = None  # show only this agent's log lines
+        self._detail_job: int | None = None  # the job shown in place of the plan
+        self._shown_job: int | None = None
         self._tick = 0
 
     def compose(self) -> ComposeResult:
@@ -226,7 +229,7 @@ class HadleyApp(App):
         runs.add_columns("", "run", "status", "project", "started", "jobs", "cost")
         agents = self.query_one("#agents", DataTable)
         agents.add_columns("", "agent", "role", "model", "effort", "status", "context", "cost", "time", "now")
-        self.query_one("#tree", Tree).border_title = "Jobs · enter or click filters the log"
+        self.query_one("#tree", Tree).border_title = "Jobs · enter or click shows task and report"
         self.query_one("#plan", VerticalScroll).border_title = "Plan"
         self.query_one("#log", RichLog).border_title = "Log"
         self.refresh_all()
@@ -278,6 +281,7 @@ class HadleyApp(App):
             self._tree_sig = None
             self._plan_sig = None
             self._log_agent = None
+            self._detail_job = None
             log = self.query_one("#log", RichLog)
             log.clear()
             log.border_title = "Log"
@@ -299,10 +303,17 @@ class HadleyApp(App):
         if sig != self._tree_sig:
             self._tree_sig = sig
             self._render_tree(run, jobs)
-        sig = (run.id, run.plan_state, plan)
+        detail = next((j for j in jobs if j.id == self._detail_job), None)
+        if detail:
+            sig = ("job", detail.id, detail.status, detail.result, detail.error)
+        else:
+            sig = (run.id, run.plan_state, plan)
         if sig != self._plan_sig:
             self._plan_sig = sig
-            self._render_plan(run, plan)
+            if detail:
+                self._render_job(run, detail)
+            else:
+                self._render_plan(run, plan)
         log = self.query_one("#log", RichLog)
         for e in self.store.events(run.id, after_id=self._last_event):
             self._write_event(log, e)
@@ -442,9 +453,9 @@ class HadleyApp(App):
             )
             parent = nodes.get(j.parent_id, tree.root)
             if j.id in has_kids:
-                nodes[j.id] = parent.add(label, data=j.agent, expand=True)
+                nodes[j.id] = parent.add(label, data=j.id, expand=True)
             else:
-                nodes[j.id] = parent.add_leaf(label, data=j.agent)  # nothing to fold: no arrow
+                nodes[j.id] = parent.add_leaf(label, data=j.id)  # nothing to fold: no arrow
         tree.root.expand_all()
 
     def _render_plan(self, run: Run, plan: str | None) -> None:
@@ -456,6 +467,33 @@ class HadleyApp(App):
             parts.append(Text("waiting for your approval: press a", style="bold yellow"))
         parts.append(Markdown(plan) if plan else Text("Mother has not written a plan yet.", style="dim"))
         self.query_one("#plan_text", Static).update(Group(*parts))
+
+    def _render_job(self, run: Run, job: Job) -> None:
+        """A job's whole task and its report, in place of the plan."""
+        box = self.query_one("#plan", VerticalScroll)
+        box.border_title = f"Job #{job.id} · c or click again shows the plan"
+        end = job.finished_at or time.time()
+        head = Text.assemble(
+            (f"{STATUS_ICONS.get(job.status, '?')} ", STATUS_STYLE.get(job.status, "")),
+            (alias_of(run, job.agent), "bold"),
+            (f" #{job.id} ", "dim"),
+            (job.status, STATUS_STYLE.get(job.status, "")),
+            ("  ·  ", "dim"),
+            fmt_duration(end - job.started_at) if job.started_at else "not started",
+            (f"  ·  ${job.cost_usd:.2f}" if job.cost_usd else "", "dim"),
+        )
+        parts = [head, Text("\nTask", style="bold underline"), Markdown(job.task)]
+        parts.append(Text("\nReport", style="bold underline"))
+        if job.result:
+            parts.append(Markdown(job.result))
+        elif job.error:
+            parts.append(Text(job.error, style="red"))
+        else:
+            parts.append(Text("no report yet: the agent is still working", style="dim"))
+        self.query_one("#plan_text", Static).update(Group(*parts))
+        if self._shown_job != job.id:  # a new job starts at its top; a refresh keeps the place
+            self._shown_job = job.id
+            box.scroll_home(animate=False)
 
     def _write_event(self, log: RichLog, e: Event) -> None:
         if self._log_agent and self._job_agent.get(e.job_id) != self._log_agent:
@@ -498,8 +536,18 @@ class HadleyApp(App):
             self.toggle_log_agent(str(event.row_key.value))
 
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
-        if event.node.data:
-            self.toggle_log_agent(str(event.node.data))
+        job_id = event.node.data
+        if job_id is None:
+            return
+        if self._detail_job == job_id:  # the same job again: back to the plan and the whole log
+            self._detail_job = None
+            self._log_agent = None
+        else:
+            self._detail_job = job_id
+            self._log_agent = self._job_agent.get(job_id)
+        self._plan_sig = None
+        self._reload_log()
+        self.refresh_run()
 
     def toggle_log_agent(self, agent: str) -> None:
         """Show only this agent's log lines; selecting it again shows everyone's."""
@@ -511,8 +559,10 @@ class HadleyApp(App):
         self.query_one("#runs", DataTable).toggle_class("hidden")
 
     def action_clear_filter(self) -> None:
-        if self._log_agent:
+        if self._log_agent or self._detail_job:
             self._log_agent = None
+            self._detail_job = None
+            self._plan_sig = None
             self._reload_log()
             self.refresh_run()
 

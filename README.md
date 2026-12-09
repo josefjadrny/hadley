@@ -291,7 +291,7 @@ can always pass a run number explicitly.
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
 | `hadley resume [run] [-d]` | Resume a paused or interrupted run; shows a plan that's waiting for approval (approves it without a terminal); retries a failed run |
 | `hadley cancel RUN` | Cancel a run for good |
-| `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), OpenAI usage, job tree, plan and log. Enter on an agent, or a click on a job, filters the log to that agent |
+| `hadley tui [run]` | Live dashboard: runs, plan progress, the team (model, effort, status, context use, cost, what each agent is doing now), OpenAI usage, job tree, plan and log. Enter on an agent filters the log to that agent; a click on a job also shows its whole task and its report |
 | `hadley service install\|uninstall\|status` | Manage the background service |
 | `hadley daemon` | Run the service's engine in the foreground (for debugging) |
 | `hadley auth [subscription\|api_key]` | Show or choose how your agents sign in, for all your projects |

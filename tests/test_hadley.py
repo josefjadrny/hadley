@@ -335,12 +335,14 @@ async def test_tui_shows_the_team(env):
         assert app.query_one("#runs").has_class("hidden")
 
 
-async def test_tui_job_tree_click_filters_the_log(env):
-    from textual.widgets import Tree
+async def test_tui_job_tree_click_shows_task_and_report(env):
+    import io
+
+    from textual.widgets import Static, Tree
 
     from hadley.tui import HadleyApp
 
-    store, run = make_run(env, "DELEGATE coder write")
+    store, run = make_run(env, "DELEGATE coder write the parser")
     await drive(store, run.id)
     app = HadleyApp(run.id)
     async with app.run_test(size=(180, 50)) as pilot:
@@ -349,13 +351,29 @@ async def test_tui_job_tree_click_filters_the_log(env):
         (mother,) = tree.root.children
         (coder,) = mother.children
         assert mother.allow_expand and not coder.allow_expand  # only a job with sub-jobs folds
+
+        def pane() -> str:
+            from rich.console import Console
+
+            console = Console(width=120, record=True, file=io.StringIO())
+            console.print(app.query_one("#plan_text", Static).content)
+            return console.export_text()
+
         tree.select_node(coder)
         await pilot.pause()
         assert app._log_agent == "coder" and "only" in app.query_one("#log").border_title
+        assert "Job #" in app.query_one("#plan").border_title
+        assert "write the parser" in pane() and "coder done: write the parser" in pane()  # task and report
         assert mother.is_expanded  # selecting does not fold anything
-        tree.select_node(coder)
+        tree.select_node(coder)  # again: back to the plan and everyone's log
         await pilot.pause()
-        assert app._log_agent is None
+        assert app._log_agent is None and app._detail_job is None
+        assert app.query_one("#plan").border_title.startswith("Plan")
+        tree.select_node(mother)
+        await pilot.pause()
+        assert "no report yet" not in pane() and app._log_agent == "mother"
+        await pilot.press("c")
+        assert app._detail_job is None and app._log_agent is None
 
 
 async def test_tui_shows_openai_usage(env):
