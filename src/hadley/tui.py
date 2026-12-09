@@ -53,6 +53,7 @@ KIND_STYLE = {
 STEP_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+)$", re.M)
 # tool arguments that say best what a call does, most telling first
 ARG_KEYS = ("description", "file_path", "query", "pattern", "url", "skill", "agent", "command")
+REFRESH_SECONDS = 5.0  # how often the screen reads the database; every second kept a CPU core busy
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -148,6 +149,13 @@ def plan_steps(plan: str | None) -> list[tuple[bool, str]]:
     return [(m.group(1) != " ", m.group(2).strip()) for m in STEP_RE.finditer(plan or "")]
 
 
+def cell_sig(value) -> object:
+    """What a table cell shows, comparable: rich Text compares equal without its style."""
+    if isinstance(value, Text):
+        return (value.plain, str(value.style), tuple((sp.start, sp.end, str(sp.style)) for sp in value.spans))
+    return value
+
+
 def one_line(text: str, width: int) -> str:
     s = " ".join(text.split())
     return s if len(s) <= width else s[: max(width - 1, 1)] + "…"
@@ -209,6 +217,8 @@ class HadleyApp(App):
         self._log_agent: str | None = None  # show only this agent's log lines
         self._detail_job: int | None = None  # the job shown in place of the plan
         self._shown_job: int | None = None
+        self._summary_lines = 0
+        self._table_cells: dict[str, dict[str, list]] = {}  # table id -> row key -> what each cell shows
         self._tick = 0
 
     def compose(self) -> ComposeResult:
@@ -220,7 +230,7 @@ class HadleyApp(App):
             yield Tree("jobs", id="tree")
             with VerticalScroll(id="plan"):
                 yield Static(id="plan_text")
-        yield RichLog(id="log", wrap=True, markup=False)
+        yield RichLog(id="log", wrap=True, markup=False, max_lines=2000)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -232,8 +242,10 @@ class HadleyApp(App):
         self.query_one("#tree", Tree).border_title = "Jobs · enter or click shows task and report"
         self.query_one("#plan", VerticalScroll).border_title = "Plan"
         self.query_one("#log", RichLog).border_title = "Log"
+        if self.run_id is not None:  # `hadley tui RUN`: start with the run's latest lines too
+            self._reload_log()
         self.refresh_all()
-        self.set_interval(1.0, self.refresh_all)
+        self.set_interval(REFRESH_SECONDS, self.refresh_all)
 
     def project_of(self, run: Run) -> Project:
         # the config changes once, when the team is chosen: key on its text so that shows
@@ -250,27 +262,29 @@ class HadleyApp(App):
         totals = self.store.run_totals()
         costs = self.store.run_costs()
         table = self.query_one("#runs", DataTable)
-        cursor = table.cursor_row
-        table.clear()
+        rows = []
         for r in runs:
             n, _ = totals.get(r.id, (0, 0.0))
             opened = r.id == self.run_id
-            table.add_row(
-                Text("●" if opened else STATUS_ICONS.get(r.status, "?"), style="bold cyan" if opened else ""),
-                Text(str(r.id), style="bold" if opened else ""),
-                Text(r.status, style=STATUS_STYLE.get(r.status, "")),
-                Text(r.name, style="bold" if opened else ""),
-                time.strftime("%b %d %H:%M", time.localtime(r.created_at)),
-                str(n),
-                cost_cell(costs.get(r.id, {})),
-                key=str(r.id),
+            rows.append(
+                (
+                    str(r.id),
+                    [
+                        Text("●" if opened else STATUS_ICONS.get(r.status, "?"), style="bold cyan" if opened else ""),
+                        Text(str(r.id), style="bold" if opened else ""),
+                        Text(r.status, style=STATUS_STYLE.get(r.status, "")),
+                        Text(r.name, style="bold" if opened else ""),
+                        time.strftime("%b %d %H:%M", time.localtime(r.created_at)),
+                        str(n),
+                        cost_cell(costs.get(r.id, {})),
+                    ],
+                )
             )
+        self._sync_table(table, rows)
         on_sub = any(c.get("subscription") for c in costs.values())
         table.border_title = "Runs · enter opens · t hides" + (f" · {SUB_MARK}$ on subscription" if on_sub else "")
         if self.run_id is None and runs:
             self.select_run(runs[0].id)
-        if runs:
-            table.move_cursor(row=min(cursor, len(runs) - 1))
         self.sub_title = "service running" if daemon_running() else "service not running (hadley service install)"
         self.refresh_run()
 
@@ -282,9 +296,7 @@ class HadleyApp(App):
             self._plan_sig = None
             self._log_agent = None
             self._detail_job = None
-            log = self.query_one("#log", RichLog)
-            log.clear()
-            log.border_title = "Log"
+            self._reload_log()  # the latest lines; replaying the whole history kept the CPU busy
 
     def refresh_run(self) -> None:
         if self.run_id is None:
@@ -368,7 +380,10 @@ class HadleyApp(App):
         parts.append(Text(one_line(run.goal, max(self.size.width - 6, 40)), style="dim italic"))
         summary = self.query_one("#summary", Static)
         summary.border_title = f"run {run.id} · {run.name}"
-        summary.update(Group(*parts))
+        # each part is one line: a new layout is only needed when their number changes (a full
+        # layout every second is what kept the CPU busy)
+        summary.update(Group(*parts), layout=len(parts) != self._summary_lines)
+        self._summary_lines = len(parts)
 
     def _render_agents(self, run: Run, project: Project, jobs: list[Job]) -> None:
         now = time.time()
@@ -382,8 +397,7 @@ class HadleyApp(App):
         now_width = max(self.size.width - 105, 24)
 
         table = self.query_one("#agents", DataTable)
-        cursor = table.cursor_row
-        table.clear()
+        rows = []
         for name in [project.root] + [n for n in project.agents if n != project.root]:
             spec = project.agents[name]
             mine = by_agent.get(name, [])
@@ -413,28 +427,51 @@ class HadleyApp(App):
             icon = SPINNER[self._tick % len(SPINNER)] if status == "running" else STATUS_ICONS.get(status, " ")
             style = STATUS_STYLE.get(status, "")
             dim = "dim" if job is None else ""
-            table.add_row(
-                Text(icon, style=style),
-                Text(spec.alias or name, style="dim bold" if dim else "bold"),
-                Text(name, style=dim),
-                Text(spec.model or "default", style=dim or "cyan"),
-                Text(spec.effort or "-", style=dim or "magenta"),
-                Text(status, style=style),
-                context_cell(usage.get(job.id) if job else None, windows),
-                # cost is booked when a turn ends, so a busy agent's first turn shows none yet
-                cost_cell(costs_by_auth(mine, auths), style=dim)
-                if any(j.cost_usd for j in mine)
-                else Text("-" if mine else "", style=dim),
-                Text(fmt_duration(spent) if mine else ""),
-                doing,
-                key=name,
+            rows.append(
+                (
+                    name,
+                    [
+                        Text(icon, style=style),
+                        Text(spec.alias or name, style="dim bold" if dim else "bold"),
+                        Text(name, style=dim),
+                        Text(spec.model or "default", style=dim or "cyan"),
+                        Text(spec.effort or "-", style=dim or "magenta"),
+                        Text(status, style=style),
+                        context_cell(usage.get(job.id) if job else None, windows),
+                        # cost is booked when a turn ends, so a busy agent's first turn shows none yet
+                        cost_cell(costs_by_auth(mine, auths), style=dim)
+                        if any(j.cost_usd for j in mine)
+                        else Text("-" if mine else "", style=dim),
+                        Text(fmt_duration(spent) if mine else ""),
+                        doing,
+                    ],
+                )
             )
-        if table.row_count:
-            table.move_cursor(row=min(cursor, table.row_count - 1))
+        self._sync_table(table, rows)
         if self._log_agent:
             table.border_title = f"Team · log shows {project.alias(self._log_agent)} only · c shows everyone"
         else:
             table.border_title = "Team · enter filters the log by agent"
+
+    def _sync_table(self, table: DataTable, rows: list[tuple[str, list]]) -> None:
+        """Show `rows` (key, cells) in `table`. Only changed cells are updated: rebuilding a table
+        every second makes Textual render every cell again and keeps a CPU core busy."""
+        old = self._table_cells.get(table.id)
+        sigs = {key: [cell_sig(c) for c in cells] for key, cells in rows}
+        if old is None or list(old) != list(sigs):
+            cursor = table.cursor_row
+            table.clear()
+            for key, cells in rows:
+                table.add_row(*cells, key=key)
+            if table.row_count:
+                table.move_cursor(row=min(cursor, table.row_count - 1))
+        else:
+            columns = list(table.columns)
+            for key, cells in rows:
+                for col, cell, sig, was in zip(columns, cells, sigs[key], old[key], strict=True):
+                    if sig != was:
+                        table.update_cell(key, col, cell, update_width=False)
+        self._table_cells[table.id] = sigs
 
     def _render_tree(self, run: Run, jobs: list[Job]) -> None:
         tree = self.query_one("#tree", Tree)
