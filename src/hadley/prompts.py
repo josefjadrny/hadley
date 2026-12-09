@@ -114,6 +114,19 @@ def system_prompt(project: Project, agent_name: str, planning: bool = False) -> 
             "`openai` tool reports a missing or refused key, stop that part and say so in your report."
         )
     parts.append(
+        "## Clean up after yourself\n"
+        "Before your report, stop every server, watcher and background process you started. Keep "
+        "one running only if your task needs it to stay up (e.g. a preview server the next agent "
+        "tests against); then list it in your report: what it is, its port and PID, and how to stop "
+        "it. Before starting a server, check whether one is already running and reuse it."
+        + (
+            " Before your final report, check that nothing your team started is still running, "
+            "except what the user asked to keep."
+            if is_root and not planning
+            else ""
+        )
+    )
+    parts.append(
         "## Waiting for long commands\n"
         "To wait for a command you started in the background (a test suite, a build), wait for its "
         "background task to finish or watch its output for the final line. Do not wait in a loop on "

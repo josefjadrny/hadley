@@ -1754,3 +1754,6 @@ def test_prompt_says_hadley_holds_the_openai_key():
     assert "Never look for the key" in system_prompt(p, "artist")
     assert "Never look for the key" not in system_prompt(p, "tester")
     assert "pgrep -f" in system_prompt(p, "tester")
+    assert "Clean up after yourself" in system_prompt(p, "tester")
+    assert "nothing your team started" in system_prompt(p, "mother")
+    assert "nothing your team started" not in system_prompt(p, "artist")
