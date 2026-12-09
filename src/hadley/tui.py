@@ -46,6 +46,7 @@ KIND_STYLE = {
     "info": "yellow",
     "plan": "green",
     "ask": "magenta",
+    "message": "magenta",
     "openai": "cyan",
 }
 STEP_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+)$", re.M)

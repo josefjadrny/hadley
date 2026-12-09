@@ -7,6 +7,9 @@
   lives in .hadley/plan.md; other agents get no tool for it.
 - `ask_user(question)`: for Mother, when the project is `interactive`. Hadley
   pauses the run until the user answers, then resumes Mother with the answer.
+
+A `delegate` call also returns early when the user sends the caller a message
+(`hadley tell`), so an agent waiting on a long task can still act on it.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import os
 
 from mcp.server.mcpserver import MCPServer
 
-from . import project_files, prompts
+from . import inbox, project_files, prompts
 from .config import parse_project
 from .store import JOB_FINAL, Job, Run, Store
 
@@ -121,18 +124,27 @@ async def delegate_impl(store: Store, caller_job_id: int, agent: str, task: str)
     store.add_event(run.id, caller.id, "delegate", f"→ {project.label(agent)} #{child.id}: {brief}")
 
     _waiting[child.id] = False
+    message = None
     try:
         while True:
             await asyncio.sleep(POLL_SECONDS)
             child = store.get_job(child.id)
             if child.status in JOB_FINAL:
                 break
+            if not _waiting.get(child.id) and store.has_messages(run.id, caller.agent):
+                # the user wrote while the caller waits: return now so it can act on the message;
+                # the child keeps working and its report comes later (see `late_reports`)
+                message = inbox.deliver(store, caller)
+                if message:
+                    break
     finally:
         abandoned = _waiting.pop(child.id, False)
 
     if abandoned:
         # the caller went on without this call: its report reaches the caller another way
         return f"(this call was abandoned; {project.label(agent)}'s report is handed over separately)"
+    if message:
+        return prompts.delegate_interrupted(project.label(agent), child.id, message)
     store.update_job(child.id, delivered=1)
     finish_wait(store, caller.id)
     if child.status == "done":

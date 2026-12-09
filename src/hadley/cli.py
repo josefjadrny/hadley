@@ -30,7 +30,7 @@ from .config import (
 )
 from .engine import Engine, EngineLocked, acquire_daemon_lock, daemon_running, run_claimed, try_lock
 from .providers import get_provider
-from .store import JOB_FINAL, Job, Run, Store
+from .store import JOB_FINAL, RUN_FINAL, Job, Run, Store
 
 app = typer.Typer(
     help="Hadley: run a tree of AI agents (Mother + specialists) from one portable YAML file.",
@@ -50,6 +50,7 @@ KIND_COLORS = {
     "limit": typer.colors.YELLOW,
     "plan": typer.colors.GREEN,
     "ask": typer.colors.MAGENTA,
+    "message": typer.colors.MAGENTA,
     "info": typer.colors.YELLOW,
 }
 PLAN_GOAL = "Carry out the plan."
@@ -1165,6 +1166,49 @@ def answer(
         typer.echo(f"Mother continues. Follow with: hadley logs -f {r.id}")
         return
     _run_engine_foreground(r.id)
+
+
+@app.command()
+def tell(
+    text: str = typer.Argument(..., help="Your message."),
+    run_id: int | None = typer.Option(None, "--run", "-r", help="Run id (default: latest of this project)."),
+    to: str | None = typer.Option(None, "--to", "-t", help="Agent id or name (default: Mother)."),
+):
+    """Send Mother (or another agent) a message while the run works. It reaches her within seconds."""
+    store = _store()
+    r = _resolve_run(store, run_id)
+    if r.status in RUN_FINAL:
+        _err(f"run {r.id} is {r.status}: nobody is left to read the message")
+    text = text.strip()
+    if not text:
+        _err("the message is empty")
+    project = parse_project(r.config)
+    agent = project.root if to is None else project.resolve(to)
+    if agent is None:
+        names = ", ".join(project.label(n) for n in project.agents)
+        _err(f"run {r.id} has no agent '{to}'. Its agents: {names}")
+    store.add_message(r.id, agent, text)
+    who = alias_of(r, agent)
+    store.add_event(r.id, None, "message", f"you → {who}: {' '.join(text.split())}")
+    typer.secho(f"message for {who} saved", fg=typer.colors.GREEN)
+    typer.echo(_delivery_hint(store, r, agent, who))
+
+
+def _delivery_hint(store: Store, r: Run, agent: str, who: str) -> str:
+    """When the message will reach `agent`, as far as Hadley can tell now."""
+    if r.status == "paused":
+        return f"The run is paused: the message reaches {who} when it continues (`hadley resume {r.id}`)."
+    if not (daemon_running() or run_claimed(r.id)):
+        return f"No Hadley process works on run {r.id}: the message reaches {who} after `hadley resume {r.id}`."
+    jobs = store.jobs_for_run(r.id)
+    mine = [j for j in jobs if j.agent == agent and j.status in ("running", "waiting")]
+    if not mine:
+        return f"{who} is not working right now: the message is waiting for {who}'s next turn."
+    job = mine[-1]
+    busy = [k for k in jobs if k.parent_id == job.id and k.status not in JOB_FINAL]
+    if busy:
+        return f"{who} is waiting for {alias_of(r, busy[0].agent)} (#{busy[0].id}): the message arrives within seconds."
+    return f"{who} is working: the message arrives after the current step, usually within seconds."
 
 
 def _retry_failed(store: Store, r: Run) -> None:

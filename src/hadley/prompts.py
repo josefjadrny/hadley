@@ -204,6 +204,17 @@ def user_answered(question: str, answer: str) -> str:
     )
 
 
+def delegate_interrupted(agent: str, child_id: int, message: str) -> str:
+    return (
+        f"{message}\n\n"
+        f"[Hadley] This delegate call returned early so you can read the message. {agent} is still "
+        f"working on #{child_id} and cannot read your messages. Do what the message needs from you now "
+        f"(e.g. update the plan, or ask the user), but do not hand out the same task again and do not "
+        f"do {agent}'s work yourself. Then end your turn: Hadley resumes you with {agent}'s report once "
+        "it finishes."
+    )
+
+
 def resume_after_child(agent: str, status: str, result: str | None, error: str | None) -> str:
     if status == "done":
         body = f"It finished. Its report:\n\n{result or '(empty report)'}"

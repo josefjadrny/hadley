@@ -16,6 +16,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -23,7 +24,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import apikey, paths, project_files, prompts
+from . import apikey, inbox, paths, project_files, prompts
 from .config import Project, Skill, mcp_launch_config, parse_project
 from .mcp_server import NOT_READY, TEAM_REASON, tools_for
 from .providers import AgentSpec, Outcome, get_provider
@@ -112,6 +113,13 @@ def build_plugin_dir(run_id: int, agent_name: str, skills: list[Path]) -> Path |
     for src in skills:
         shutil.copytree(src, skills_dir / src.name, symlinks=False)
     return root
+
+
+def inbox_command(job_id: int) -> str:
+    """The PostToolUse hook that hands an agent the user's messages (see `inbox`)."""
+    return shlex.join(
+        ["env", f"HADLEY_HOME={paths.home()}", sys.executable, "-m", "hadley.inbox", "--job", str(job_id)]
+    )
 
 
 class Engine:
@@ -353,6 +361,7 @@ class Engine:
             inherit_mcp=agent.inherit_mcp,
             protected_dirs=[hadley_dir],
             env={**self._job_env(run, job), **auth_set},
+            inbox_command=inbox_command(job.id),
             unset_env=[*auth_unset, *apikey.HIDDEN_FROM_AGENTS],
         )
 
@@ -410,7 +419,8 @@ class Engine:
         else:
             # a fresh session; resume_note holds the task plus a hand-off after a context overflow
             resume, session_id, prompt = False, str(uuid.uuid4()), job.resume_note or job.task
-        prompt = "\n\n".join([*notes, prompt])
+        message = inbox.deliver(self.store, job)  # what the user sent while the agent was not working
+        prompt = "\n\n".join([*notes, *([message] if message else []), prompt])
 
         self.store.update_job(
             job.id,

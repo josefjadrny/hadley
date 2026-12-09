@@ -17,12 +17,15 @@ tool over MCP. Behaviour is driven by the task text:
   LONG_REPORT ...              (task prefix) return a 10,000-character report
   LATE_NOTE ...                (task prefix) after the report, a second turn (a background
                                task finished late) answers with a short note
+  AWAIT_MESSAGE                make tool calls until Hadley's PostToolUse hook hands over a
+                               message from the user (like an agent busy with its own work)
 """
 
 import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -57,6 +60,20 @@ async def call_tool(mcp_config: dict, tool: str, args: dict, timeout: float | No
             return "call returned"
         res = await s.call_tool(tool, args)
         return "".join(getattr(c, "text", "") for c in res.content)
+
+
+def run_hook(tool: str) -> str | None:
+    """Run the PostToolUse hooks from --settings like Claude Code does; return their added context."""
+    settings = json.loads(arg("--settings") or "{}")
+    added = []
+    for group in settings.get("hooks", {}).get("PostToolUse", []):
+        for hook in group.get("hooks", []):
+            p = subprocess.run(
+                hook["command"], shell=True, input=json.dumps({"tool_name": tool}), capture_output=True, text=True
+            )
+            if p.stdout.strip():
+                added.append(json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
+    return "\n".join(added) or None
 
 
 TEAM = """```yaml
@@ -121,6 +138,7 @@ def main():
             "api_key": os.environ.get("ANTHROPIC_API_KEY"),
             "auth_token": os.environ.get("ANTHROPIC_AUTH_TOKEN"),
             "openai_key": os.environ.get("OPENAI_API_KEY"),
+            "settings": json.loads(arg("--settings") or "{}"),
         }
         fh.write(json.dumps(record) + "\n")
 
@@ -204,6 +222,14 @@ def main():
                 continue
             reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "ask_user", {"question": line[4:]})))
             break  # like Mother: end the turn and wait for the answer
+        if line == "AWAIT_MESSAGE":
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                got = run_hook("Bash")
+                if got:
+                    reports.append("hook: " + " ".join(got.split()))
+                    break
+                time.sleep(0.1)
         if line == "RELEASE":
             (STATE / "release").write_text("1")
         if line == "AWAIT_RELEASED":
@@ -235,6 +261,9 @@ def main():
                 reports.append("no delegate tool")
                 continue
             reports.append(asyncio.run(call_tool(json.loads(mcp_cfg), "delegate", {"agent": callee, "task": sub})))
+            got = run_hook("mcp__hadley__delegate")
+            if got:
+                reports.append("hook: " + " ".join(got.split()))
 
     usage = {
         "input_tokens": 5,
@@ -252,6 +281,9 @@ def main():
             },
         }
     )
+    if reports:  # what the tool calls returned, for tests that look past the final result
+        with (STATE / "reports.log").open("a") as fh:
+            fh.write(json.dumps({"agent": agent, "sid": sid, "reports": reports}) + "\n")
     result = f"{agent} done: {task.splitlines()[0][:40]}"
     if reports:
         result += " | " + " | ".join(reports)

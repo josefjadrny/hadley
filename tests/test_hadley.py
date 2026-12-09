@@ -1757,3 +1757,140 @@ def test_prompt_says_hadley_holds_the_openai_key():
     assert "Clean up after yourself" in system_prompt(p, "tester")
     assert "nothing your team started" in system_prompt(p, "mother")
     assert "nothing your team started" not in system_prompt(p, "artist")
+
+
+# ---- messages from the user (`hadley tell`) ----------------------------------
+
+
+def reports(tmp_path, agent):
+    f = tmp_path / "fake" / "reports.log"
+    lines = [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+    return [r for x in lines if x["agent"] == agent for r in x["reports"]]
+
+
+async def until(pred, timeout=20.0):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not pred():
+        assert loop.time() < end, "timed out"
+        await asyncio.sleep(0.05)
+
+
+def working(store, run_id, agent):
+    return any(j.agent == agent and j.status == "running" for j in store.jobs_for_run(run_id))
+
+
+async def test_message_reaches_mother_while_she_waits_for_a_child(env):
+    store, run = make_run(env, "DELEGATE coder SLEEP slow work")
+
+    async def user():
+        await until(lambda: working(store, run.id, "coder"))
+        store.add_message(run.id, "mother", "Measure the fps again, please.")
+        await until(lambda: not store.has_messages(run.id, "mother"))
+        (env / "fake" / "release").write_text("1")
+
+    await asyncio.gather(drive(store, run.id), user())
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    mother_job, coder_job = store.jobs_for_run(run.id)[:2]
+    # her delegate call came back early with the message while the coder kept working ...
+    got = reports(env, "mother")
+    assert any("Measure the fps again, please." in x and "still working on #" in x for x in got), got
+    assert not any("coder done" in x for x in got)
+    # ... and once the coder finished she was resumed with its report
+    mother = [c for c in calls(env) if c["agent"] == "mother"]
+    assert len(mother) == 2 and mother[1]["resumed"] and "coder done: SLEEP slow work" in mother[1]["prompt"]
+    assert coder_job.status == "done" and coder_job.delivered == 1
+    (m,) = store.messages(run.id)
+    assert m.delivered_at and m.job_id == mother_job.id
+    assert any(e.kind == "message" and e.job_id == mother_job.id for e in store.events(run.id))
+
+
+async def test_message_reaches_a_working_agent_through_the_hook(env):
+    store, run = make_run(env, "DELEGATE coder AWAIT_MESSAGE")
+
+    async def user():
+        await until(lambda: working(store, run.id, "coder"))
+        store.add_message(run.id, "coder", "Use the GPU flags.")
+
+    await asyncio.gather(drive(store, run.id), user())
+    r = store.get_run(run.id)
+    assert r.status == "done", r.error
+    assert any(
+        "hook: [Hadley] The user sent you a message" in x and "Use the GPU flags." in x for x in reports(env, "coder")
+    )
+    (m,) = store.messages(run.id)
+    assert m.job_id == store.jobs_for_run(run.id)[1].id
+    for c in calls(env):
+        (hook,) = c["settings"]["hooks"]["PostToolUse"][0]["hooks"]
+        assert "hadley.inbox" in hook["command"] and "--job" in hook["command"]
+
+
+async def test_message_sent_before_a_turn_comes_with_its_prompt(env):
+    store, run = make_run(env, "DELEGATE coder build it")
+    store.add_message(run.id, "mother", "Hello Mother")
+    store.add_message(run.id, "coder", "Hello coder")
+    store.add_message(run.id, "coder", "And keep it small")
+    await drive(store, run.id)
+    assert store.get_run(run.id).status == "done"
+    mother, coder = calls(env)[:2]
+    assert "Hello Mother" in mother["prompt"] and "Hello coder" not in mother["prompt"]
+    assert "2 messages" in coder["prompt"] and coder["prompt"].index("Hello coder") < coder["prompt"].index("keep it")
+    assert "build it" in coder["prompt"]
+    assert all(m.delivered_at for m in store.messages(run.id))
+
+
+def test_inbox_hook_prints_each_message_once(env, monkeypatch, capsys):
+    import io
+
+    from hadley import inbox
+
+    store, run = make_run(env, "x")
+    job = store.jobs_for_run(run.id)[0]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    assert inbox.main(["--job", str(job.id)]) == 0 and capsys.readouterr().out == ""
+    store.add_message(run.id, "mother", "hi")
+    assert inbox.main(["--job", str(job.id)]) == 0 and capsys.readouterr().out == ""  # queued: the engine hands it over
+    store.update_job(job.id, status="running")
+    inbox.main(["--job", str(job.id)])
+    out = json.loads(capsys.readouterr().out)
+    assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "hi" in out["hookSpecificOutput"]["additionalContext"]
+    inbox.main(["--job", str(job.id)])
+    assert capsys.readouterr().out == ""
+    assert inbox.main(["--job", "nope"]) == 0  # a broken call never fails the agent's tool call
+
+
+def test_settings_carry_the_inbox_hook():
+    from hadley.engine import inbox_command
+    from hadley.providers import AgentSpec
+
+    p = parse_project(project_dict())
+    spec = AgentSpec(name="coder", agent=p.agents["coder"], system_prompt="s", workdir=Path("."))
+    assert "--settings" not in ClaudeCodeProvider("claude").build_command(spec, session_id="a", resume=False)
+    spec.inbox_command = inbox_command(7)
+    cmd = ClaudeCodeProvider("claude").build_command(spec, session_id="a", resume=False)
+    hooks = json.loads(cmd[cmd.index("--settings") + 1])["hooks"]["PostToolUse"]
+    assert hooks[0]["matcher"] == "*" and hooks[0]["hooks"][0]["command"].endswith("-m hadley.inbox --job 7")
+
+
+def test_tell_command(env, monkeypatch):
+    d = env / "proj"
+    assert _cli(["init", str(d), "--goal", "x", "-t", "coding"], env, monkeypatch).exit_code == 0
+    assert _cli(["run", "-d"], d, monkeypatch).exit_code == 0
+    store = Store()
+    r = store.list_runs(limit=1)[0]
+    res = _cli(["tell", "Use the GPU flags."], d, monkeypatch)
+    assert res.exit_code == 0, res.output
+    assert "saved" in res.output and f"hadley resume {r.id}" in res.output  # no engine works on it
+    (m,) = store.messages(r.id)
+    assert m.to_agent == parse_project(r.config).root and m.text == "Use the GPU flags." and not m.delivered_at
+    assert any(e.kind == "message" and "Use the GPU flags." in e.text for e in store.events(r.id))
+    res = _cli(["tell", "x", "--to", "ghost"], d, monkeypatch)
+    assert res.exit_code == 1 and "has no agent 'ghost'" in res.output
+    assert _cli(["tell", "   "], d, monkeypatch).exit_code == 1
+    store.update_run(r.id, status="paused")
+    assert "The run is paused" in _cli(["tell", "later"], d, monkeypatch).output
+    store.update_run(r.id, status="done")
+    res = _cli(["tell", "too late"], d, monkeypatch)
+    assert res.exit_code == 1 and "is done" in res.output

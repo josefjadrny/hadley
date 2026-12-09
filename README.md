@@ -280,6 +280,7 @@ can always pass a run number explicitly.
 | `hadley run [dir] [-g TASK] [-d] [--plan FILE] [--from-plan]` | Start a run. `-g` overrides `goal:`, `-d` hands it to the service, `--plan` starts from your own plan, `--from-plan` carries out `.hadley/plan.md` (both count as approved) |
 | `hadley plan [run] [--change "…"]` | Show Mother's plan, or ask her to change the plan waiting for you |
 | `hadley answer ["TEXT"] [-r RUN]` | Answer Mother's question (asks for it if left out); the run continues |
+| `hadley tell "TEXT" [-r RUN] [--to AGENT]` | Send Mother (or, with `--to`, another agent) a message while the run works. It arrives within seconds, without stopping anyone |
 | `hadley status [run] [-a]` | List runs (`-a`: all projects), or show one run's job tree and cost |
 | `hadley logs [run] [-f] [-n N]` | Show the last N events; `-f` keeps following |
 | `hadley pause [run]` | Pause a run (agents stop; nothing is lost) |
@@ -518,6 +519,7 @@ The agent's tools:
 | **An agent runs out of context** | Long conversations are summarised automatically (`context_window` sets when). If one still outgrows the model, Hadley starts that agent in a **new session** with its original task and a note to continue from the files already in the workdir. Mother re-reads her plan first. |
 | **A report is very long** | Agents are asked to keep reports short and put details in files. Anything over `limits.max_report_chars` is cut off, so one report can't fill Mother's context. |
 | **You press Ctrl-C or `hadley pause`** | Agents stop and nothing is lost. `hadley resume` continues. |
+| **You want to say something while they work** | `hadley tell "…"` reaches Mother within seconds. If she is working, it comes with her next step. If she is waiting on an agent, her `delegate` call returns early with your message; that agent keeps working and she gets its report later. If she is not running (paused, or between turns), it comes with her next turn. `--to <agent>` writes to another agent the same way. `hadley logs` shows when it arrived. |
 | **Mother has a question** (`interactive: true`) | The run pauses. In `hadley run` you answer right in the terminal; otherwise `hadley status` shows the question and `hadley answer "…"` replies. Mother continues in the same conversation. With `interactive: false` she never asks and lists her assumptions in the report. |
 | **`plan_approval` is on** | Mother writes the plan and the run pauses; nothing is delegated before you approve. In `hadley run` she shows it and Enter approves ("n" lets you say what to change); otherwise `hadley resume` (or `a` in the TUI) approves. She re-reads the plan, including your edits. |
 | **A run finishes or is cancelled** | Its plan and final report move to `.hadley/runs/<id>/`, so the next run starts fresh. Reuse an old plan with `hadley run --plan .hadley/runs/<id>/plan.md`. A failed run keeps its plan in place: `hadley resume` retries it, `hadley run --from-plan` starts over from it. |

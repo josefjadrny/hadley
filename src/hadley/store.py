@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS job_auth (
     job_id  INTEGER PRIMARY KEY,
     auth    TEXT NOT NULL
 );
+-- Messages the user sends to an agent while a run works (`hadley tell`). `to_agent` is an agent
+-- id; a message is delivered once, to whichever job of that agent sees it first.
+CREATE TABLE IF NOT EXISTS messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        INTEGER NOT NULL,
+    to_agent      TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    delivered_at  REAL,
+    job_id        INTEGER
+);
+CREATE INDEX IF NOT EXISTS messages_open ON messages(run_id, to_agent, delivered_at);
 """
 
 
@@ -164,6 +176,17 @@ class Event:
     ts: float
     kind: str
     text: str
+
+
+@dataclass
+class Message:
+    id: int
+    run_id: int
+    to_agent: str
+    text: str
+    created_at: float
+    delivered_at: float | None
+    job_id: int | None  # the job it was delivered to
 
 
 @dataclass
@@ -388,6 +411,43 @@ class Store:
             (run_id,),
         )
         return [VendorUsage(*r) for r in rows]
+
+    # ---- messages from the user -------------------------------------------
+
+    def add_message(self, run_id: int, to_agent: str, text: str) -> int:
+        cur = self._conn.execute(
+            "INSERT INTO messages(run_id, to_agent, text, created_at) VALUES (?,?,?,?)",
+            (run_id, to_agent, text, time.time()),
+        )
+        return cur.lastrowid
+
+    def has_messages(self, run_id: int, agent: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM messages WHERE run_id=? AND to_agent=? AND delivered_at IS NULL LIMIT 1", (run_id, agent)
+        ).fetchone()
+        return row is not None
+
+    def take_messages(self, run_id: int, agent: str, job_id: int) -> list[Message]:
+        """The agent's undelivered messages, oldest first, marked delivered to `job_id`.
+
+        Atomic: the engine, the agent's hook and its delegate call may all look at once, and each
+        message must reach the agent exactly once.
+        """
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT * FROM messages WHERE run_id=? AND to_agent=? AND delivered_at IS NULL ORDER BY id",
+                (run_id, agent),
+            ).fetchall()
+            if rows:
+                c.execute(
+                    f"UPDATE messages SET delivered_at=?, job_id=? WHERE id IN ({','.join('?' * len(rows))})",
+                    (time.time(), job_id, *(r["id"] for r in rows)),
+                )
+        return [Message(**dict(r)) for r in rows]
+
+    def messages(self, run_id: int) -> list[Message]:
+        rows = self._conn.execute("SELECT * FROM messages WHERE run_id=? ORDER BY id", (run_id,))
+        return [Message(**dict(r)) for r in rows]
 
     # ---- events ----------------------------------------------------------
 

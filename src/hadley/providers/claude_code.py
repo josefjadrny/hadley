@@ -123,6 +123,10 @@ class ClaudeCodeProvider:
             cmd += ["--disallowedTools", *denied]
         if spec.plugin_dir:
             cmd += ["--plugin-dir", str(spec.plugin_dir)]
+        if spec.inbox_command:
+            # added to the user's own settings, not replacing them
+            hook = {"type": "command", "command": spec.inbox_command}
+            cmd += ["--settings", json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [hook]}]}})]
         return cmd
 
     @staticmethod
