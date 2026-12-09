@@ -1732,3 +1732,25 @@ async def test_tui_marks_subscription_cost(env):
             console.print(app.query_one("#summary").content)
         assert "$1.25 API + ~$2.50 subscription, not billed" in cap.get()
         assert "on subscription" in app.query_one("#runs").border_title
+
+
+def test_prompt_says_hadley_holds_the_openai_key():
+    from hadley.config import parse_project
+    from hadley.prompts import system_prompt
+
+    p = parse_project(
+        {
+            "name": "x",
+            "root": "mother",
+            "mcp_servers": {"openai": {"command": "hadley", "args": ["openai-mcp"]}},
+            "agents": {
+                "mother": {"purpose": "lead", "can_call": ["artist"]},
+                "artist": {"purpose": "art", "mcp": ["openai"]},
+                "tester": {"purpose": "test"},
+            },
+        }
+    )
+    assert "Never look for the key" in system_prompt(p, "mother")
+    assert "Never look for the key" in system_prompt(p, "artist")
+    assert "Never look for the key" not in system_prompt(p, "tester")
+    assert "pgrep -f" in system_prompt(p, "tester")

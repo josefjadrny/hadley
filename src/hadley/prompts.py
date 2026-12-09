@@ -105,6 +105,21 @@ def system_prompt(project: Project, agent_name: str, planning: bool = False) -> 
             "working directory and name them in the report. If the task is unclear or impossible, say "
             "so in the report rather than guessing."
         )
+    uses_openai = a.mcp and "openai" in a.mcp or any("openai" in project.agents[n].mcp for n in a.can_call)
+    if uses_openai and not planning:
+        parts.append(
+            "## OpenAI key\n"
+            "Hadley holds the OpenAI API key and passes it to the `openai` tools itself; no agent "
+            "ever sees it. Never look for the key, ask the user for it or store it anywhere. If an "
+            "`openai` tool reports a missing or refused key, stop that part and say so in your report."
+        )
+    parts.append(
+        "## Waiting for long commands\n"
+        "To wait for a command you started in the background (a test suite, a build), wait for its "
+        "background task to finish or watch its output for the final line. Do not wait in a loop on "
+        "`pgrep -f <text>` or `ps | grep <text>`: the loop's own shell contains that text, so it always "
+        "finds itself and never ends."
+    )
     parts.append(
         f"The `{HADLEY_DIR}/` folder belongs to Hadley (its configuration and the plan). Do not read, "
         "change or delete anything in it."

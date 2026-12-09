@@ -637,6 +637,11 @@ def _openai_decision(reason: str) -> bool:
         if source == "environment":
             typer.echo("  (The background service does not see your shell: add it to Hadley's env file too.)")
         return True
+    return _ask_openai_key()
+
+
+def _ask_openai_key() -> bool:
+    """Ask for an OpenAI key, check it and store it in Hadley's env file. False if none was given."""
     typer.echo(f"It is kept in {paths.env_file()}, readable by you only, and never in the project file.")
     while True:
         key = _ask_secret("Paste your OpenAI API key (input is hidden; Enter: go on without OpenAI)")
@@ -747,6 +752,17 @@ def _team_step(store: Store, r: Run) -> bool:
                 return False
         else:
             typer.secho("choose 1 or 2", fg=typer.colors.RED)
+    if uses_openai(project) and not apikey.current_key(apikey.OPENAI_KEY_VAR)[0]:
+        # settle the key now, not halfway through the run when an agent first needs it
+        typer.secho(
+            "\nThis team calls OpenAI, which needs an OpenAI API key: https://platform.openai.com/api-keys", bold=True
+        )
+        if not _ask_openai_key():
+            typer.secho(
+                "! no OpenAI key: the agents that use OpenAI cannot start until you add "
+                f"OPENAI_API_KEY=... to {paths.env_file()}",
+                fg=typer.colors.YELLOW,
+            )
     # plan_state goes back to None: Mother writes the assigned plan, and the user confirms it
     store.update_run(
         r.id, config_json=json.dumps(project.model_dump(mode="json")), team_state="chosen", plan_state=None
