@@ -44,6 +44,9 @@ path = "src/hadley/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/hadley"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["media"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
