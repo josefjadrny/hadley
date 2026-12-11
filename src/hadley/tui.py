@@ -125,11 +125,11 @@ def fmt_duration(seconds: float | None) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def bar(fraction: float, width: int = 10) -> Text:
-    """A meter that turns yellow past 60 % and red past 85 %."""
+def bar(fraction: float, width: int = 10, style: str | None = None) -> Text:
+    """A meter; without a style it turns yellow past 60 % and red past 85 %."""
     f = min(max(fraction, 0.0), 1.0)
     full = round(f * width)
-    style = "green" if f < 0.6 else "yellow" if f < 0.85 else "bold red"
+    style = style or ("green" if f < 0.6 else "yellow" if f < 0.85 else "bold red")
     return Text.assemble(("▰" * full, style), ("▱" * (width - full), "dim"))
 
 
@@ -363,7 +363,7 @@ class HadleyApp(App):
         steps = plan_steps(plan)
         if steps:
             done = sum(d for d, _ in steps)
-            p = Text.assemble(("plan ", "dim"), bar(done / len(steps), 20), f" {done}/{len(steps)}")
+            p = Text.assemble(("plan ", "dim"), bar(done / len(steps), 20, "green"), f" {done}/{len(steps)}")
             nxt = next((s for d, s in steps if not d), None)
             if nxt:
                 p.append("   next: ", style="dim")
