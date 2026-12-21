@@ -144,6 +144,11 @@ def context_cell(usage: Usage | None, windows: dict[str, int]) -> Text:
     return Text.assemble(bar(f, 8), f" {f:4.0%} ", (f"{fmt_tokens(usage.context_tokens)}/{fmt_tokens(window)}", "dim"))
 
 
+def model_name(model: str) -> str:
+    """An exact model id without the parts that say nothing here: `claude-opus-5-6` -> `opus-5-6`."""
+    return re.sub(r"-\d{8}(?=$|\[)", "", model.removeprefix("claude-"))
+
+
 def plan_steps(plan: str | None) -> list[tuple[bool, str]]:
     """Checklist lines of Mother's plan: (done, text)."""
     return [(m.group(1) != " ", m.group(2).strip()) for m in STEP_RE.finditer(plan or "")]
@@ -317,7 +322,8 @@ class HadleyApp(App):
             self._render_tree(run, jobs)
         detail = next((j for j in jobs if j.id == self._detail_job), None)
         if detail:
-            sig = ("job", detail.id, detail.status, detail.result, detail.error)
+            usage = self.store.usage_for_run(run.id).get(detail.id)
+            sig = ("job", detail.id, detail.status, detail.result, detail.error, usage and usage.model)
         else:
             sig = (run.id, run.plan_state, plan)
         if sig != self._plan_sig:
@@ -394,13 +400,16 @@ class HadleyApp(App):
         by_agent: dict[str, list[Job]] = {}
         for j in jobs:
             by_agent.setdefault(j.agent, []).append(j)
-        now_width = max(self.size.width - 105, 24)
+        now_width = max(self.size.width - 109, 24)
 
         table = self.query_one("#agents", DataTable)
         rows = []
         for name in [project.root] + [n for n in project.agents if n != project.root]:
             spec = project.agents[name]
             mine = by_agent.get(name, [])
+            # the exact model of the agent's latest turn; an alias from the project file (`sonnet`)
+            # says which one only once Claude Code has answered
+            exact = next((u.model for j in reversed(mine) if (u := usage.get(j.id)) and u.model), None)
             active = [j for j in mine if j.status in ("running", "waiting", "queued")]
             job = active[-1] if active else (mine[-1] if mine else None)
             status = job.status if job else "idle"
@@ -434,7 +443,7 @@ class HadleyApp(App):
                         Text(icon, style=style),
                         Text(spec.alias or name, style="dim bold" if dim else "bold"),
                         Text(name, style=dim),
-                        Text(spec.model or "default", style=dim or "cyan"),
+                        Text(model_name(exact or spec.model or "default"), style=dim or "cyan"),
                         Text(spec.effort or "-", style=dim or "magenta"),
                         Text(status, style=style),
                         context_cell(usage.get(job.id) if job else None, windows),
@@ -470,7 +479,9 @@ class HadleyApp(App):
             for key, cells in rows:
                 for col, cell, sig, was in zip(columns, cells, sigs[key], old[key], strict=True):
                     if sig != was:
-                        table.update_cell(key, col, cell, update_width=False)
+                        # an alias grows into the exact model id; other columns keep their width
+                        grows = str(table.columns[col].label) == "model"
+                        table.update_cell(key, col, cell, update_width=grows)
         self._table_cells[table.id] = sigs
 
     def _render_tree(self, run: Run, jobs: list[Job]) -> None:
@@ -510,6 +521,8 @@ class HadleyApp(App):
         box = self.query_one("#plan", VerticalScroll)
         box.border_title = f"Job #{job.id} · c or click again shows the plan"
         end = job.finished_at or time.time()
+        usage = self.store.usage_for_run(run.id).get(job.id)
+        model = usage.model if usage else None
         head = Text.assemble(
             (f"{STATUS_ICONS.get(job.status, '?')} ", STATUS_STYLE.get(job.status, "")),
             (alias_of(run, job.agent), "bold"),
@@ -518,6 +531,7 @@ class HadleyApp(App):
             ("  ·  ", "dim"),
             fmt_duration(end - job.started_at) if job.started_at else "not started",
             (f"  ·  ${job.cost_usd:.2f}" if job.cost_usd else "", "dim"),
+            (f"  ·  {model}" if model else "", "cyan"),
         )
         parts = [head, Text("\nTask", style="bold underline"), Markdown(job.task)]
         parts.append(Text("\nReport", style="bold underline"))

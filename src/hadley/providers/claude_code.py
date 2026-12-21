@@ -65,13 +65,19 @@ def _context_report(message: dict) -> str | None:
     return json.dumps({"model": message.get("model"), "tokens": tokens})
 
 
-def _window_report(result: dict) -> str | None:
-    """A `usage` event with the context window, which the CLI reports only in `result`."""
+def _window_report(result: dict, answered: str | None = None) -> str | None:
+    """A `usage` event with the context window, which the CLI reports only in `result`.
+
+    `answered` is the model of the agent's last message. `modelUsage` covers the whole
+    conversation, so after a model change the old one can still have the highest cost.
+    """
     per_model = result.get("modelUsage")
     if not isinstance(per_model, dict) or not per_model:
         return None
-    # the agent's own model did most of the work; side calls (a small model for titles) did little
-    model, info = max(per_model.items(), key=lambda kv: float((kv[1] or {}).get("costUSD") or 0))
+    mine = {m: i for m, i in per_model.items() if answered and m.split("[")[0] == answered.split("[")[0]}
+    # else: the agent's own model did most of the work; side calls (a small model for titles) did little
+    model, info = max((mine or per_model).items(), key=lambda kv: float((kv[1] or {}).get("costUSD") or 0))
+    model = answered or model
     window = (info or {}).get("contextWindow")
     return json.dumps({"model": model, "window": int(window)}) if window else None
 
@@ -178,6 +184,7 @@ class ClaudeCodeProvider:
 
         stderr_task = asyncio.create_task(read_stderr())
         sid = session_id
+        answered: str | None = None  # the model of the agent's last message
         results: list[dict] = []
         rejected_reset: float | None = None
         limit_seen = False
@@ -198,7 +205,9 @@ class ClaudeCodeProvider:
                     await say("session", sid or "")
                 elif t == "assistant":
                     msg = evt.get("message") or {}
-                    if (u := _context_report(msg)) is not None:
+                    # a subagent's messages have their own model and context: not this agent's
+                    if not evt.get("parent_tool_use_id") and (u := _context_report(msg)) is not None:
+                        answered = msg.get("model") or answered
                         await say("usage", u)
                     for block in msg.get("content") or []:
                         bt = block.get("type")
@@ -217,7 +226,7 @@ class ClaudeCodeProvider:
                         await say("limit", f"usage limit reached ({info.get('rateLimitType') or 'window'})")
                 elif t == "result":
                     results.append(evt)
-                    if (w := _window_report(evt)) is not None:
+                    if (w := _window_report(evt, answered)) is not None:
                         await say("usage", w)
         except asyncio.CancelledError:
             await self._stop(proc)

@@ -335,6 +335,51 @@ async def test_tui_shows_the_team(env):
         assert app.query_one("#runs").has_class("hidden")
 
 
+def test_window_report_keeps_the_model_that_answered():
+    from hadley.providers.claude_code import _window_report
+
+    # a conversation that moved to a newer model: the old one still has the highest cost
+    result = {
+        "modelUsage": {
+            "claude-sonnet-5-5": {"costUSD": 9.0, "contextWindow": 200_000},
+            "claude-sonnet-5-6[1m]": {"costUSD": 0.5, "contextWindow": 1_000_000},
+        }
+    }
+    assert json.loads(_window_report(result, "claude-sonnet-5-6")) == {
+        "model": "claude-sonnet-5-6",
+        "window": 1_000_000,
+    }
+    assert json.loads(_window_report(result))["model"] == "claude-sonnet-5-5"
+
+
+async def test_tui_shows_the_exact_model(env):
+    from textual.widgets import DataTable
+
+    from hadley.tui import HadleyApp, model_name
+
+    assert model_name("claude-opus-5-6") == "opus-5-6"
+    assert model_name("claude-haiku-4-5-20251001") == "haiku-4-5"
+    assert model_name("claude-sonnet-4-5-20250929[1m]") == "sonnet-4-5[1m]"
+    assert model_name("sonnet") == "sonnet"
+
+    store, run = make_run(env, "DELEGATE coder write")
+    await drive(store, run.id)
+    coder = next(j for j in store.jobs_for_run(run.id) if j.agent == "coder")
+    store.set_usage(coder.id, model="claude-sonnet-5-5")
+    app = HadleyApp(run.id)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        team = app.query_one("#agents", DataTable)
+        assert str(team.get_row("coder")[3]) == "sonnet-5-5"
+        assert str(team.get_row("tester")[3]) == "default"  # not called yet: only the setting is known
+        store.set_usage(coder.id, model="claude-sonnet-5-6-longer")  # the column grows with it
+        app.refresh_all()
+        await pilot.pause()
+        assert str(team.get_row("coder")[3]) == "sonnet-5-6-longer"
+        column = next(c for c in team.columns.values() if str(c.label) == "model")
+        assert column.content_width >= len("sonnet-5-6-longer")
+
+
 async def test_tui_job_tree_click_shows_task_and_report(env):
     import io
 
